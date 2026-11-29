@@ -1,0 +1,18 @@
+docs/ai/prompts/groq-product-evidence-v1.txt -text
+scripts/cloud_access_admin.sql.in text eol=lf
+
+# Preserve authorized source bytes and BOM.
+/participant-data/advanced/cycles.csv -text
+/participant-data/advanced/messages.csv -text
+/participant-data/advanced/notes.csv -text
+/participant-data/advanced/planned_breaks.csv -text
+/participant-data/advanced/quality.csv -text
+/participant-data/advanced/shifts.csv -text
+/participant-data/advanced/states.csv -text
+/participant-data/basic/S01/cycles.csv -text
+/participant-data/basic/S01/messages.csv -text
+/participant-data/basic/S01/notes.csv -text
+/participant-data/basic/S01/planned_breaks.csv -text
+/participant-data/basic/S01/quality.csv -text
+/participant-data/basic/S01/shifts.csv -text
+/participant-data/basic/S01/states.csv -text

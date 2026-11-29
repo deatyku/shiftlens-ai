@@ -1,0 +1,236 @@
+-- cloud-access-sql/v3.1. Execute as the trusted schema owner in one transaction.
+DO $install$
+BEGIN
+    IF (SELECT array_agg(version_num) FROM __SHIFT_SCHEMA__.alembic_version)
+            IS DISTINCT FROM ARRAY['0005_history_read_grants']::varchar[]
+        OR current_user <> '__INSTALLER_NAME__' THEN
+        RAISE EXCEPTION 'Expected ShiftLens 0005 and a separate installer';
+    END IF;
+
+CREATE ROLE __OWNER__ NOLOGIN NOSUPERUSER NOCREATEROLE NOCREATEDB NOREPLICATION NOBYPASSRLS NOINHERIT;
+GRANT __OWNER__ TO CURRENT_USER WITH ADMIN FALSE, INHERIT FALSE, SET TRUE GRANTED BY CURRENT_USER;
+GRANT USAGE, CREATE ON SCHEMA __SHIFT_SCHEMA__ TO __OWNER__;
+GRANT USAGE ON SCHEMA __SHIFT_SCHEMA__ TO __OPERATOR__;
+GRANT SELECT (version_num) ON __SHIFT_SCHEMA__.alembic_version TO __OPERATOR__;
+
+CREATE TABLE __SHIFT_SCHEMA__.cloud_access_operations (
+    id uuid PRIMARY KEY,
+    token uuid NOT NULL UNIQUE REFERENCES __SHIFT_SCHEMA__.access_tokens(id),
+    role_name text NOT NULL CHECK (role_name IN ('HISTORY_READER','MASTER')),
+    begins timestamptz NOT NULL,
+    ends timestamptz NOT NULL,
+    bundles text[] NOT NULL,
+    installed_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+
+CREATE FUNCTION __SHIFT_SCHEMA__.cloud_access_operation(
+    p_action text, p_id uuid, p_role text, p_begins timestamptz, p_ends timestamptz,
+    p_bundles text[], p_digest text
+) RETURNS TABLE (state text, token_id uuid)
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+AS $body$
+DECLARE
+    existing record;
+    existing_token __SHIFT_SCHEMA__.access_tokens%ROWTYPE;
+    normalized text[];
+    new_actor uuid;
+    new_token uuid;
+    checked_at timestamptz;
+BEGIN
+    PERFORM __SHIFT_SCHEMA__.cloud_access_assert_v3();
+    IF p_action IS NULL OR p_action NOT IN ('issue','status','revoke') OR p_id IS NULL THEN
+        RAISE EXCEPTION 'Invalid administrative operation' USING ERRCODE = '22023';
+    END IF;
+    PERFORM pg_advisory_xact_lock(hashtextextended('shiftlens:cloud-access:' || p_id::text, 0));
+    SELECT operation.id,operation.token,operation.role_name,operation.begins,operation.ends,operation.bundles
+        INTO existing FROM __SHIFT_SCHEMA__.cloud_access_operations operation WHERE operation.id=p_id;
+    IF p_action = 'issue' THEN
+        IF p_role IS NULL OR p_role NOT IN ('HISTORY_READER','MASTER')
+                OR p_begins IS NULL OR p_ends IS NULL OR p_ends <= p_begins
+                OR p_ends - p_begins > interval '48 hours'
+                OR p_digest IS NULL OR p_digest !~ '^[0-9a-f]{64}$'
+                OR p_bundles IS NULL OR array_position(p_bundles, NULL) IS NOT NULL
+                OR NOT p_bundles <@ ARRAY[__APPROVED_BUNDLES__]::text[]
+                OR (p_role = 'MASTER' AND cardinality(p_bundles) <> 0)
+                OR (p_role = 'HISTORY_READER' AND cardinality(p_bundles) < 1) THEN
+            RAISE EXCEPTION 'Invalid administrative parameters' USING ERRCODE = '22023';
+        END IF;
+        normalized := ARRAY(SELECT DISTINCT item FROM unnest(p_bundles) item ORDER BY item);
+        IF cardinality(p_bundles) <> cardinality(normalized) THEN
+            RAISE EXCEPTION 'Duplicate history bundle' USING ERRCODE = '22023';
+        END IF;
+        IF existing.id IS NULL THEN
+            IF p_ends <= clock_timestamp() THEN
+                RAISE EXCEPTION 'Access window already expired' USING ERRCODE = '22023';
+            END IF;
+            new_actor := gen_random_uuid();
+            new_token := gen_random_uuid();
+            INSERT INTO __SHIFT_SCHEMA__.actors(id,label,roles)
+                VALUES(new_actor,'cloud-access:' || p_role,ARRAY[p_role]);
+            INSERT INTO __SHIFT_SCHEMA__.access_tokens(id,actor_id,token_sha256,issued_at,expires_at)
+                VALUES(new_token,new_actor,p_digest,p_begins,p_ends);
+            INSERT INTO __SHIFT_SCHEMA__.history_read_grants(access_token_id,bundle_sha256,expires_at)
+                SELECT new_token,item,p_ends FROM unnest(normalized) item;
+            INSERT INTO __SHIFT_SCHEMA__.cloud_access_operations(id,token,role_name,begins,ends,bundles)
+                VALUES(p_id,new_token,p_role,p_begins,p_ends,normalized)
+                RETURNING id,token,role_name,begins,ends,bundles INTO existing;
+        ELSE
+            SELECT t.* INTO existing_token FROM __SHIFT_SCHEMA__.access_tokens t WHERE t.id=existing.token;
+            IF (existing.role_name,existing.begins,existing.ends,existing.bundles,existing_token.token_sha256::text)
+                    IS DISTINCT FROM (p_role,p_begins,p_ends,normalized,p_digest) THEN
+                RAISE EXCEPTION 'Operation parameters differ from original issuance' USING ERRCODE = '22023';
+            END IF;
+        END IF;
+    ELSE
+        IF existing.id IS NULL THEN
+            RETURN QUERY SELECT 'NOT_FOUND'::text, NULL::uuid;
+            RETURN;
+        END IF;
+        IF p_action = 'revoke' THEN
+            UPDATE __SHIFT_SCHEMA__.access_tokens t SET revoked_at=clock_timestamp()
+                WHERE t.id=existing.token AND t.revoked_at IS NULL;
+        END IF;
+    END IF;
+    SELECT t.* INTO STRICT existing_token FROM __SHIFT_SCHEMA__.access_tokens t WHERE t.id=existing.token;
+    checked_at := clock_timestamp();
+    RETURN QUERY SELECT CASE
+        WHEN existing_token.revoked_at IS NOT NULL OR NOT EXISTS(
+            SELECT 1 FROM __SHIFT_SCHEMA__.actors a WHERE a.id=existing_token.actor_id AND a.is_active
+        ) THEN 'REVOKED'
+        WHEN existing_token.expires_at <= checked_at THEN 'EXPIRED'
+        WHEN existing_token.issued_at > checked_at THEN 'SCHEDULED'
+        ELSE 'ACTIVE'
+    END, existing.token;
+END
+$body$;
+
+REVOKE ALL ON TABLE __SHIFT_SCHEMA__.cloud_access_operations FROM PUBLIC;
+REVOKE ALL ON FUNCTION __SHIFT_SCHEMA__.cloud_access_operation(text,uuid,text,timestamptz,timestamptz,text[],text) FROM PUBLIC;
+
+CREATE FUNCTION __SHIFT_SCHEMA__.cloud_access_assert_v3()
+RETURNS text[]
+LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog, pg_temp
+AS $audit$
+DECLARE
+    installer oid := to_regrole('__INSTALLER_NAME__');
+    admin oid := to_regrole('__OPERATOR_NAME__');
+    runtime oid := to_regrole('__RUNTIME_NAME__');
+    owner_role oid := to_regrole('__OWNER_NAME__');
+    ns oid := to_regnamespace('__SCHEMA_NAME__');
+    operation oid := to_regprocedure('__SCHEMA_NAME__.cloud_access_operation(text,uuid,text,timestamptz,timestamptz,text[],text)');
+    audit oid := to_regprocedure('__SCHEMA_NAME__.cloud_access_assert_v3()');
+    relation record;
+    attr record;
+    right_name text;
+    expected boolean;
+BEGIN
+    -- Dedicated logins may not inherit privileges or SET ROLE through any membership.
+    IF installer IS NULL OR admin IS NULL OR runtime IS NULL OR owner_role IS NULL OR admin=runtime OR
+        (SELECT count(*) FROM pg_roles WHERE oid IN (admin,runtime,owner_role)
+          AND NOT (rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication OR rolbypassrls)
+          AND rolcanlogin = (oid <> owner_role)) <> 3 OR
+        EXISTS (SELECT FROM pg_auth_members m
+                WHERE m.member IN (admin,runtime,owner_role) OR
+                    -- Every direct or indirect membership path ends with an edge into the target role.
+                    m.roleid IN (admin,runtime) OR
+                    (m.roleid=owner_role AND NOT (m.member=installer
+                        AND m.grantor=10 AND m.admin_option AND NOT m.inherit_option AND NOT m.set_option))) OR
+        EXISTS (SELECT FROM pg_database WHERE datname=current_database()
+                AND datdba IN (admin,runtime,owner_role)) OR
+        EXISTS (SELECT FROM pg_namespace WHERE oid=ns AND nspowner IN (admin,runtime,owner_role)) OR
+        EXISTS (SELECT FROM unnest(ARRAY[admin,runtime,owner_role]) u(id) WHERE has_schema_privilege(id,ns,'CREATE'))
+    THEN
+        RAISE EXCEPTION 'Cloud access role separation failed' USING ERRCODE='42501';
+    END IF;
+    IF operation IS NULL OR audit IS NULL OR NOT EXISTS (
+        SELECT FROM pg_proc WHERE oid=operation AND proowner=owner_role AND prosecdef
+          AND proconfig=ARRAY['search_path=pg_catalog, pg_temp']
+    ) OR EXISTS (
+        SELECT FROM pg_proc p, LATERAL aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) a
+        WHERE p.oid IN (operation,audit) AND a.privilege_type='EXECUTE' AND
+            (a.grantee NOT IN (p.proowner,admin,CASE WHEN p.oid=audit THEN owner_role ELSE p.proowner END)
+             OR (a.grantee<>p.proowner AND a.is_grantable))
+    ) OR has_function_privilege(runtime,operation,'EXECUTE')
+      OR has_function_privilege(runtime,audit,'EXECUTE')
+      OR NOT has_function_privilege(admin,operation,'EXECUTE')
+      OR NOT has_function_privilege(admin,audit,'EXECUTE')
+      OR NOT has_function_privilege(owner_role,audit,'EXECUTE')
+      OR EXISTS (SELECT FROM pg_proc WHERE oid=audit AND (prosecdef OR proowner <> installer
+          OR proconfig IS DISTINCT FROM ARRAY['search_path=pg_catalog, pg_temp']))
+    THEN
+        RAISE EXCEPTION 'Cloud access function permissions failed' USING ERRCODE='42501';
+    END IF;
+
+    FOR relation IN
+        SELECT oid, relname, relacl, relowner FROM pg_class WHERE relnamespace=ns AND relname IN
+            ('actors','access_tokens','history_read_grants','cloud_access_operations','alembic_version')
+    LOOP
+        IF relation.relowner IN (admin,runtime,owner_role)
+          OR has_table_privilege(admin,relation.oid,'INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER,REFERENCES')
+          OR has_table_privilege(runtime,relation.oid,'INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER,REFERENCES')
+          OR has_table_privilege(owner_role,relation.oid,'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER,REFERENCES')
+          OR EXISTS (SELECT FROM aclexplode(relation.relacl) WHERE grantee=0)
+          OR (relation.relname='cloud_access_operations' AND
+              (has_table_privilege(admin,relation.oid,'SELECT') OR has_table_privilege(runtime,relation.oid,'SELECT')))
+        THEN
+            RAISE EXCEPTION 'Cloud access relation permissions failed' USING ERRCODE='42501';
+        END IF;
+        FOR attr IN SELECT attnum,attname,attacl FROM pg_attribute
+                    WHERE attrelid=relation.oid AND attnum>0 AND NOT attisdropped
+        LOOP
+            IF has_column_privilege(admin,relation.oid,attr.attnum,'INSERT,UPDATE,REFERENCES')
+              OR has_column_privilege(runtime,relation.oid,attr.attnum,'INSERT,UPDATE,REFERENCES')
+              OR EXISTS (SELECT FROM aclexplode(attr.attacl) WHERE grantee=0)
+              OR (relation.relname='cloud_access_operations' AND
+                  (has_column_privilege(admin,relation.oid,attr.attnum,'SELECT')
+                   OR has_column_privilege(runtime,relation.oid,attr.attnum,'SELECT')))
+            THEN
+                RAISE EXCEPTION 'Cloud access column permissions failed' USING ERRCODE='42501';
+            END IF;
+            FOREACH right_name IN ARRAY ARRAY['SELECT','INSERT','UPDATE','REFERENCES']
+            LOOP
+                expected := CASE relation.relname
+                    WHEN 'actors' THEN
+                        (right_name='SELECT' AND attr.attname IN ('id','is_active'))
+                        OR (right_name='INSERT' AND attr.attname IN ('id','label','roles'))
+                    WHEN 'access_tokens' THEN right_name='SELECT'
+                        OR (right_name='INSERT' AND attr.attname IN ('id','actor_id','token_sha256','issued_at','expires_at'))
+                        OR (right_name='UPDATE' AND attr.attname='revoked_at')
+                    WHEN 'history_read_grants' THEN right_name='INSERT'
+                        AND attr.attname IN ('access_token_id','bundle_sha256','expires_at')
+                    WHEN 'cloud_access_operations' THEN right_name IN ('SELECT','INSERT')
+                        AND attr.attname IN ('id','token','role_name','begins','ends','bundles')
+                    ELSE false END;
+                IF has_column_privilege(owner_role,relation.oid,attr.attnum,right_name)<>expected
+                  OR has_column_privilege(owner_role,relation.oid,attr.attnum,right_name || ' WITH GRANT OPTION')
+                THEN
+                    RAISE EXCEPTION 'Cloud access owner exceeds or lacks column permissions' USING ERRCODE='42501';
+                END IF;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    RETURN ARRAY['cloud-access-sql/v3.1','__OPERATOR_NAME__','__RUNTIME_NAME__','__OWNER_NAME__'];
+END
+$audit$;
+
+REVOKE ALL ON FUNCTION __SHIFT_SCHEMA__.cloud_access_assert_v3() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION __SHIFT_SCHEMA__.cloud_access_assert_v3() TO __OWNER__, __OPERATOR__;
+GRANT SELECT (id,is_active), INSERT (id,label,roles) ON __SHIFT_SCHEMA__.actors TO __OWNER__;
+GRANT SELECT (id,actor_id,token_sha256,issued_at,expires_at,revoked_at),
+      INSERT (id,actor_id,token_sha256,issued_at,expires_at), UPDATE (revoked_at)
+    ON __SHIFT_SCHEMA__.access_tokens TO __OWNER__;
+GRANT INSERT (access_token_id,bundle_sha256,expires_at)
+    ON __SHIFT_SCHEMA__.history_read_grants TO __OWNER__;
+GRANT SELECT (id,token,role_name,begins,ends,bundles), INSERT (id,token,role_name,begins,ends,bundles)
+    ON __SHIFT_SCHEMA__.cloud_access_operations TO __OWNER__;
+ALTER FUNCTION __SHIFT_SCHEMA__.cloud_access_operation(text,uuid,text,timestamptz,timestamptz,text[],text)
+    OWNER TO __OWNER__;
+SET LOCAL ROLE __OWNER__;
+GRANT EXECUTE ON FUNCTION __SHIFT_SCHEMA__.cloud_access_operation(text,uuid,text,timestamptz,timestamptz,text[],text)
+    TO __OPERATOR__;
+RESET ROLE;
+REVOKE CREATE ON SCHEMA __SHIFT_SCHEMA__ FROM __OWNER__;
+REVOKE __OWNER__ FROM CURRENT_USER GRANTED BY CURRENT_USER;
+PERFORM __SHIFT_SCHEMA__.cloud_access_assert_v3();
+END
+$install$;
