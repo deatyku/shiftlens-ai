@@ -1,0 +1,3 @@
+machine_id,shift_id,cycle_no,end,duration_s,produced
+TPA-DEMO,DEMO-INSUFFICIENT,1,2026-11-01T16:00:30+05:00,30,1
+TPA-DEMO,DEMO-INSUFFICIENT,2,2026-11-01T16:01:00+05:00,30,1

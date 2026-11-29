@@ -58,7 +58,7 @@ class CloudGrant(BaseModel):
     bundle_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     provider: Literal["groq"]
     model: str = Field(min_length=1, max_length=120)
-    purpose: Literal["stop-classification"]
+    purpose: Literal["stop-classification", "demo-stop-classification"]
     approved_by: str = Field(min_length=1, max_length=120)
     expires_at: AwareDatetime
 
@@ -115,7 +115,7 @@ def _source_bundle_sha256(connection, event_id, actor_id):
     return origin["shift_digest"] if origin["projections"] == 0 else None
 
 
-def cloud_allowed(connection, event_id, actor, provider, model, purpose, *, now=None) -> bool:
+def cloud_allowed(connection, event_id, actor, provider, model, purpose, *, now=None, required_bundle=None) -> bool:
     """Match a private, expiring grant to authoritative event provenance and an active MASTER."""
     if not actor or "MASTER" not in (actor.get("roles") or ()):
         return False
@@ -123,4 +123,6 @@ def cloud_allowed(connection, event_id, actor, provider, model, purpose, *, now=
     allowed_digests = {grant.bundle_sha256 for grant in _server_grants()
                        if (grant.provider, grant.model, grant.purpose) == (provider, model, purpose)
                        and grant.expires_at > checked_at}
+    if required_bundle is not None:
+        allowed_digests.intersection_update({required_bundle})
     return bool(allowed_digests and _source_bundle_sha256(connection, event_id, actor["id"]) in allowed_digests)

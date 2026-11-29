@@ -16,3 +16,14 @@ scripts/cloud_access_admin.sql.in text eol=lf
 /participant-data/basic/S01/quality.csv -text
 /participant-data/basic/S01/shifts.csv -text
 /participant-data/basic/S01/states.csv -text
+
+# Evidence-First admission hashes these files byte for byte.
+docs/ai/prompts/groq-evidence-first-v2-demo.txt -text
+backend/app/groq_demo.py text eol=lf
+backend/app/stop_evidence.py text eol=lf
+backend/app/persistence.py text eol=lf
+frontend/src/App.tsx text eol=lf
+frontend/src/api.ts text eol=lf
+scripts/evidence-first-browser.cjs text eol=lf
+scripts/read_evidence_first.py text eol=lf
+docs/demo-fixture/*.csv -text

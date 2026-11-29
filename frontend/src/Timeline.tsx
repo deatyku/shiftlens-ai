@@ -19,6 +19,8 @@ export function Timeline({ shift, intervals, open }: { shift: ShiftDetail; inter
   const host = useRef<HTMLDivElement>(null)
   useEffect(() => {
     if (!host.current) return
+    // Оба API /timeline возвращают state_intervals, а event_id связывает только STOP со stop_events.
+    // Здесь время переводится в координаты графика. NO_SIGNAL остаётся самостоятельным состоянием.
     const start = Date.parse(shift.start_at)
     const chart = init(host.current, undefined, { renderer: 'svg' })
     const series: CustomSeriesOption = {

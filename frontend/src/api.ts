@@ -42,6 +42,7 @@ export type StopDetail = Stop & {
   current_decision?: { category: Category; comment: string | null } | null
   decision_version?: number
   latest_analysis?: Analysis | null
+  latest_demo_analysis?: Analysis | null
 }
 export type Analysis = {
   analysis_id: string
@@ -49,11 +50,13 @@ export type Analysis = {
   result_origin: 'MODEL' | 'SYSTEM'
   suggested_category: Category | null
   explanation: string | null
+  cited_evidence?: { evidence_id: string; kind: string; text: string }[]
   evidence_ids: string[]
   model: string | null
   analyzed_at: string
   prompt_version: string
   error_code: string | null
+  reused?: boolean
 }
 
 const apiOrigin = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/+$/, '')

@@ -5,7 +5,9 @@ import { Timeline } from './Timeline'
 import { History } from './History'
 
 type Dashboard = { shift: ShiftDetail; intervals: Interval[]; stops: Stop[] }
-const analysisEnabled = import.meta.env.VITE_AI_ANALYSIS_ENABLED === 'true'
+const demoAnalysis = import.meta.env.VITE_AI_DEMO_ENABLED === 'true'
+const analysisEnabled = demoAnalysis || import.meta.env.VITE_AI_ANALYSIS_ENABLED === 'true'
+const demoAnalysisLabel = 'Демонстрационный AI-анализ. Полная квалификация модели не завершена. Решение принимает мастер'
 const analysisDisabledMessage = 'ИИ-анализ недоступен. Причину можно указать вручную.'
 const analysisForbiddenMessage = 'Для запроса ИИ-анализа нужны права мастера.'
 const cloudTransferDeniedMessage = 'Для этой остановки нет разрешения на передачу данных провайдеру.'
@@ -118,7 +120,14 @@ function AnalysisSummary({ analysis }: { analysis?: Analysis | null }) {
     <p><b>{analysis.status === 'NEEDS_REVIEW' ? 'Нужна проверка мастера' : 'Предложенная причина'}</b>
       {analysis.suggested_category ? ' · ' + categories[analysis.suggested_category] : ''}</p>
     {analysis.explanation && <p>{analysis.explanation}</p>}
-    {!!analysis.evidence_ids.length && <p className="evidence-meta">Свидетельства: {analysis.evidence_ids.join(', ')}</p>}
+    {!!analysis.cited_evidence?.length && <ul aria-label="Исходные свидетельства анализа">
+      {analysis.cited_evidence.map(source => <li key={source.evidence_id} data-evidence-id={source.evidence_id}>
+        <span className="evidence-meta">{source.evidence_id}</span>
+        <blockquote style={{ whiteSpace: 'pre-wrap' }}>{source.text}</blockquote>
+      </li>)}
+    </ul>}
+    {!analysis.cited_evidence && !!analysis.evidence_ids.length &&
+      <p className="evidence-meta">Свидетельства: {analysis.evidence_ids.join(', ')}</p>}
     {analysis.result_origin === 'MODEL' && <p className="evidence-meta">{analysis.model} · {analysis.prompt_version}</p>}
   </>
 }
@@ -136,6 +145,11 @@ function StopPanel({ id, close, token, onTokenInvalid, onSaved }: {
   const [analysisNotice, setAnalysisNotice] = useState('')
   const [analysisPending, setAnalysisPending] = useState(false)
   const [analysisBlock, setAnalysisBlock] = useState('')
+  const [liveAnalysisId, setLiveAnalysisId] = useState<string | null>(null)
+  const savedDemo = data?.latest_demo_analysis
+  const latestAnalysis = data?.latest_analysis
+  const showingDemo = latestAnalysis?.prompt_version?.endsWith('-demo') && latestAnalysis.result_origin === 'MODEL'
+  const shownAnalysis = demoAnalysis && !showingDemo && savedDemo ? savedDemo : latestAnalysis
   const analysisUnavailable = analysisEnabled ? analysisBlock : analysisDisabledMessage
   const mutation = useRef<AbortController | null>(null)
   useEffect(() => () => mutation.current?.abort(), [])
@@ -146,6 +160,7 @@ function StopPanel({ id, close, token, onTokenInvalid, onSaved }: {
   useEffect(() => {
     const abort = new AbortController()
     setData(null)
+    setLiveAnalysisId(null)
     setError('')
     request<StopDetail>('/stop-events/' + id, token, { signal: abort.signal }).then((value) => {
       if (abort.signal.aborted) return
@@ -200,28 +215,35 @@ function StopPanel({ id, close, token, onTokenInvalid, onSaved }: {
     setAnalysisPending(true)
     setAnalysisNotice('')
     try {
-      const result = await request<Analysis>('/stop-events/' + id + '/analyses', token, {
+      const path = '/stop-events/' + id + '/analyses' + (demoAnalysis ? '?demo=true' : '')
+      const result = await request<Analysis>(path, token, {
         signal: controller.signal, method: 'POST', headers: { 'Idempotency-Key': key },
       })
       if (controller.signal.aborted) return
       retryKey.current = null
+      setLiveAnalysisId(result.result_origin === 'MODEL' && !result.reused ? result.analysis_id : null)
       if (result.status === 'PROVIDER_UNAVAILABLE') {
         if (result.error_code === 'PROVIDER_DISABLED') setAnalysisBlock(analysisDisabledMessage)
         if (result.error_code === 'CLOUD_TRANSFER_NOT_ALLOWED') setAnalysisBlock(cloudTransferDeniedMessage)
       }
-      setData((current) => current ? { ...current, latest_analysis: result } : current)
+      setData((current) => current ? { ...current, latest_analysis: result,
+        latest_demo_analysis: demoAnalysis && result.result_origin === 'MODEL' ? result : current.latest_demo_analysis,
+      } : current)
     } catch (issue) {
       if (controller.signal.aborted) return
       if (issue instanceof ApiError && issue.status === 401) {
         onTokenInvalid(issue.message)
       } else if (issue instanceof ApiError && issue.status === 403) {
-        setAnalysisBlock(analysisForbiddenMessage)
+        setAnalysisBlock(demoAnalysis ? 'Демонстрационный допуск для этой остановки недоступен.' : analysisForbiddenMessage)
+      } else if (issue instanceof ApiError && issue.status === 429) {
+        setAnalysisNotice('Бесплатная квота или интервал между запросами не позволяют отправить запрос.')
       } else if (!(issue instanceof ApiError) || issue.status === 409 || issue.status >= 500) {
         retryKey.current = key
         try {
           const latest = await request<StopDetail>('/stop-events/' + id, token, { signal: controller.signal })
           if (controller.signal.aborted) return
           setData(latest)
+          setLiveAnalysisId(null)
           setAnalysisNotice('Ответ анализа не получен. Карточка перечитана.')
         } catch (refreshIssue) {
           if (controller.signal.aborted) return
@@ -256,9 +278,15 @@ function StopPanel({ id, close, token, onTokenInvalid, onSaved }: {
         <div className="stop-actions">
           <section><h3>Анализ ИИ</h3>
             {data.decision_version !== undefined ? <>
+              {(demoAnalysis || shownAnalysis?.prompt_version?.endsWith('-demo')) &&
+                <p className="notice">{demoAnalysisLabel}</p>}
+              {shownAnalysis?.prompt_version?.endsWith('-demo') && shownAnalysis.result_origin === 'MODEL' &&
+                shownAnalysis.analysis_id !== liveAnalysisId &&
+                <p className="evidence-meta">Повторное использование сохранённого ответа Groq.</p>}
               {analysisUnavailable && <p id="analysis-unavailable" role="status">{analysisUnavailable}</p>}
-              {(!analysisUnavailable || (data.latest_analysis && data.latest_analysis.status !== 'PROVIDER_UNAVAILABLE'))
-                && <AnalysisSummary analysis={data.latest_analysis} />}
+              {(shownAnalysis !== latestAnalysis) && <AnalysisSummary analysis={latestAnalysis} />}
+              {(!analysisUnavailable || (shownAnalysis && shownAnalysis.status !== 'PROVIDER_UNAVAILABLE'))
+                && <AnalysisSummary analysis={shownAnalysis} />}
               <button className="button button-secondary" disabled={Boolean(analysisUnavailable) || analysisPending || saving}
                 aria-describedby={analysisUnavailable ? 'analysis-unavailable' : undefined}
                 onClick={analyze}>{analysisPending ? 'Анализ выполняется…' : 'Запросить анализ'}</button>

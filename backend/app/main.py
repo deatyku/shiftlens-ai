@@ -258,12 +258,14 @@ def stop(event_id: UUID, request: Request):
 
 
 @app.post("/api/v1/stop-events/{event_id}/analyses", status_code=201)
-def analyze_stop(event_id: UUID, request: Request, idempotency_key: UUID | None = Header(default=None)):
+def analyze_stop(event_id: UUID, request: Request, idempotency_key: UUID | None = Header(default=None), demo: bool = False):
     engine, actor = access(request, "MASTER")
-    from backend.app import analysis
+    from backend.app import analysis, groq_demo
 
     try:
-        result = analysis.analyze(engine, event_id, actor, idempotency_key)
+        result = analysis.analyze(engine, event_id, actor, idempotency_key, demo=demo)
+    except groq_demo.DemoNotAllowed:
+        raise ApiError(403, "DEMO_ANALYSIS_NOT_ALLOWED", "The demo analysis permit is unavailable for this stop.") from None
     except analysis.AnalysisBusy:
         raise ApiError(409, "ANALYSIS_IN_PROGRESS", "An analysis is already in progress.") from None
     except analysis.AnalysisQuotaExceeded:

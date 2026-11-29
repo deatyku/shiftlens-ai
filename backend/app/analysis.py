@@ -16,18 +16,23 @@ import pydantic
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import text
 
+from backend.app import groq_demo
 from backend.app.groq_access import cloud_allowed, selection_fingerprint
 from backend.app.groq_approval import APPROVED_REPORT_SHA256
 from backend.app.groq_quota import (
     QUOTA_LOCK, AnalysisBusy, AnalysisQuotaExceeded, dispatch, finish, inspect, parse_confirmed_rpm, recover, reserve,
 )
 from backend.app.persistence import read_stop
+from backend.app.stop_evidence import attach_demo_citations
 
 
 MODEL = "openai/gpt-oss-20b"
 PROMPT_VERSION = "groq-product-evidence-v1"
+DEMO_PROMPT_VERSION = groq_demo.PROMPT_VERSION
 PROMPT_PATH = Path(__file__).resolve().parents[2] / f"docs/ai/prompts/{PROMPT_VERSION}.txt"
 PROMPT_SHA256 = "06d0098d37cf9ad1560b178eadab7044cda79aa23f7d7f3311dc8180fec5800f"
+DEMO_PROMPT_PATH = PROMPT_PATH.with_name(f"{DEMO_PROMPT_VERSION}.txt")
+DEMO_PROMPT_SHA256 = "1e4c9ef1cc0773bb2703d7d419f4a1919d76db0e2f5aca0e9536ce2194b11133"
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
 MAX_OUTPUT_TOKENS = 1536
 TIMEOUT = 15
@@ -43,15 +48,18 @@ class ProviderFailure(Exception):
         self.code = code
 
 
-class Proposal(BaseModel):
+class EvidenceProposal(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    event_id: str
     suggested_category: Literal["BREAKDOWN", "CHANGEOVER", "MATERIAL_WAIT", "OTHER"] | None
     status: Literal["SUGGESTED", "NEEDS_REVIEW"]
-    explanation: str = Field(min_length=1, max_length=1000)
     evidence_ids: list[str]
     requires_review: bool
+
+
+class Proposal(EvidenceProposal):
+    event_id: str
+    explanation: str = Field(min_length=1, max_length=1000)
 
 
 @dataclass(frozen=True)
@@ -63,6 +71,7 @@ class Budget:
     until: datetime
     tpm: int = 8000
     rpm: int | None = None
+    demo: bool = False
 
 
 @dataclass(frozen=True)
@@ -95,10 +104,11 @@ def budget_from_environment():
     return Budget(key, window, requests, tokens, until, tpm, rpm)
 
 
-def load_prompt() -> str | None:
+def load_prompt(*, demo=False) -> str | None:
+    path, expected = (DEMO_PROMPT_PATH, DEMO_PROMPT_SHA256) if demo else (PROMPT_PATH, PROMPT_SHA256)
     try:
-        source = PROMPT_PATH.read_bytes()
-        if sha256(source).hexdigest() == PROMPT_SHA256:
+        source = path.read_bytes()
+        if sha256(source).hexdigest() == expected:
             return source.decode("utf-8")
     except (OSError, UnicodeError):
         pass
@@ -114,16 +124,19 @@ def unique_fields(pairs):
     return result
 
 
-def validate_result(body: str, event_id, source_types: dict[str, str]) -> Proposal:
+def validate_result(body: str, event_id, source_types: dict[str, str], *, demo=False) -> EvidenceProposal:
     try:
-        candidate = Proposal.model_validate(json.loads(body, object_pairs_hook=unique_fields))
+        schema = EvidenceProposal if demo else Proposal
+        candidate = schema.model_validate(json.loads(body, object_pairs_hook=unique_fields))
     except (TypeError, ValueError) as exc:
         raise InvalidAnalysis("Response does not match the analysis schema") from exc
-    if candidate.event_id != str(event_id) or not candidate.explanation.strip() or "\x00" in candidate.explanation:
+    if isinstance(candidate, Proposal) and (
+        candidate.event_id != str(event_id) or not candidate.explanation.strip() or "\x00" in candidate.explanation
+    ):
         raise InvalidAnalysis("Invalid response event or explanation")
     cited = set(candidate.evidence_ids)
     if (not cited or len(cited) != len(candidate.evidence_ids) or not cited <= source_types.keys()
-            or {source_types[item] for item in cited} != set(source_types.values())):
+            or (not demo and {source_types[item] for item in cited} != set(source_types.values()))):
         raise InvalidAnalysis("Incorrect evidence set")
     review = candidate.status == "NEEDS_REVIEW"
     if review != candidate.requires_review or review != (candidate.suggested_category is None):
@@ -131,8 +144,13 @@ def validate_result(body: str, event_id, source_types: dict[str, str]) -> Propos
     return candidate
 
 
-def request_body(payload, prompt):
-    schema = Proposal.model_json_schema()
+def request_body(payload, prompt, *, demo=False):
+    schema = (EvidenceProposal if demo else Proposal).model_json_schema()
+    if not demo:
+        # Retain the product wire field order and serialized reserve.
+        fields = ("event_id", "suggested_category", "status", "explanation", "evidence_ids", "requires_review")
+        schema["properties"] = {name: schema["properties"][name] for name in fields}
+        schema["required"] = list(fields)
     schema.pop("title")
     for definition in schema["properties"].values():
         for keyword in ("title", "minLength", "maxLength"):
@@ -189,28 +207,28 @@ def evidence_payload(event, evidence):
     ]}, opaque
 
 
-def groq_request(payload, prompt, key):
+def groq_request(payload, prompt, key, *, demo=False):
     return httpx2.Request("POST", GROQ_URL, headers={"Authorization": f"Bearer {key}"},
-                          json=request_body(payload, prompt))
+                          json=request_body(payload, prompt, demo=demo))
 
 
 def request_reserve(request) -> int:
     return len(request.content) + MAX_OUTPUT_TOKENS + 24
 
 
-def validate_reply(reply, payload, key):
+def validate_reply(reply, payload, key, *, demo=False):
     if reply.model != MODEL or key in reply.body or key in reply.model:
         raise InvalidAnalysis("Unsafe provider response")
     proposal = validate_result(reply.body, payload["event_id"], {
         item["evidence_id"]: item["source_type"] for item in payload["evidence"]
-    })
-    if key in proposal.explanation:
+    }, demo=demo)
+    if isinstance(proposal, Proposal) and key in proposal.explanation:
         raise InvalidAnalysis("Unsafe provider response")
     return proposal
 
 
 async def _groq_request(payload, prompt, budget):
-    request = groq_request(payload, prompt, budget.key)
+    request = groq_request(payload, prompt, budget.key, demo=budget.demo)
     try:
         async with asyncio.timeout(TIMEOUT):
             async with httpx2.AsyncClient(
@@ -218,6 +236,12 @@ async def _groq_request(payload, prompt, budget):
                 follow_redirects=False, trust_env=False, timeout=TIMEOUT,
             ) as client:
                 response = await client.send(request)
+                if budget.demo:
+                    try:
+                        groq_demo.record_acceptance_response(payload["event_id"], response, budget.key)
+                    except (ValueError, OSError):
+                        if response.is_success:
+                            raise InvalidAnalysis("Provider observation could not be preserved") from None
                 response.raise_for_status()
                 try:
                     result = json.loads(response.content, object_pairs_hook=unique_fields)
@@ -263,11 +287,13 @@ def _saved(connection, analysis_id):
     row["input_evidence_ids"] = [link["record_id"] for link in links if link["use_kind"] == "INPUT"]
     row["evidence_ids"] = [link["record_id"] for link in links if link["use_kind"] == "CITED"]
     row["requires_review"] = row["status"] != "SUGGESTED"
+    attach_demo_citations(connection, row)
     return row
 
 
 def _complete(connection, request_id, event_id, actor_id, *, status, error=None, explanation=None,
-              model=None, category=None, actual_provider=None, inputs=(), cites=(), quota_blocked=False):
+              model=None, category=None, actual_provider=None, inputs=(), cites=(), quota_blocked=False,
+              demo=False):
     analysis_id = uuid4()
     connection.execute(text("""
         INSERT INTO ai_analyses (id,event_id,actor_id,requested_provider,actual_provider,model,analyzed_at,
@@ -276,7 +302,8 @@ def _complete(connection, request_id, event_id, actor_id, *, status, error=None,
             :category,:explanation,:error)
     """), {
         "id": analysis_id, "event": event_id, "actor": actor_id, "actual": actual_provider, "model": model,
-        "prompt": PROMPT_VERSION, "origin": "MODEL" if model else "SYSTEM", "status": status,
+        "prompt": DEMO_PROMPT_VERSION if demo else PROMPT_VERSION,
+        "origin": "MODEL" if model else "SYSTEM", "status": status,
         "category": category, "explanation": explanation, "error": error,
     })
     links = [{"id": analysis_id, "event": event_id, "record": item, "kind": kind}
@@ -292,7 +319,19 @@ def _complete(connection, request_id, event_id, actor_id, *, status, error=None,
     return _saved(connection, analysis_id)
 
 
-def analyze(engine, event_id, actor, idempotency_key: UUID | None = None, *, provider=None):
+def _demo_access(connection, event, record, actor, product_fingerprint):
+    permit = groq_demo.authorize(connection, product_fingerprint, MODEL)
+    if permit is None or record not in permit.permit.events:
+        raise groq_demo.DemoNotAllowed
+    if not groq_demo.stage_allows(permit, record):
+        raise groq_demo.DemoNotAllowed
+    bundle, _ = groq_demo.EVENTS[record]
+    if not cloud_allowed(connection, event, actor, "groq", MODEL, groq_demo.PURPOSE, required_bundle=bundle):
+        raise groq_demo.DemoNotAllowed
+    return permit
+
+
+def analyze(engine, event_id, actor, idempotency_key: UUID | None = None, *, provider=None, demo=False):
     if actor is None or "MASTER" not in actor["roles"]:
         return None
     # Do not grant a dual-role actor permission to send unpublished inputs to a provider.
@@ -304,36 +343,58 @@ def analyze(engine, event_id, actor, idempotency_key: UUID | None = None, *, pro
     payload, opaque = evidence_payload(event, stop["evidence"])
     source_ids = set(opaque.values())
     request_id = uuid4()
-    idempotency = idempotency_key or uuid4()
+    idempotency = uuid4() if demo else idempotency_key or uuid4()
+    if demo:
+        key = os.getenv("GROQ_API_KEY", "")
+        if (APPROVED_REPORT_SHA256 is not None or not re.fullmatch(r"[A-Za-z0-9_-]{16,256}", key)
+                or engine.url.host not in {"127.0.0.1", "localhost", "::1"}
+                or engine.url.database != "shiftlens_eval"):
+            raise groq_demo.DemoNotAllowed
+        product_fingerprint = admission_id("0" * 64)
     recover(engine)
     with engine.begin() as connection:
         connection.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": QUOTA_LOCK})
-        existing = _row(connection, """
-            SELECT id,analysis_id FROM analysis_requests
-            WHERE event_id=:event AND actor_id=:actor AND idempotency_key=:key
-        """, event=event, actor=actor_id, key=idempotency)
+        if demo:
+            permit = _demo_access(connection, event, stop["state_record_id"], actor, product_fingerprint)
+            budget = Budget(key, permit.window, len(permit.permit.events),
+                            sum(groq_demo.EVENTS[record][1] for record in permit.permit.events),
+                            permit.until, rpm=1, demo=True)
+            existing = _row(connection, """
+                SELECT r.id,r.analysis_id FROM analysis_requests r
+                JOIN groq_quota_attempts q ON q.id=r.id
+                WHERE r.event_id=:event AND q.quota_window=:window
+            """, event=event, window=permit.window)
+        else:
+            budget = budget_from_environment() if source_ids else None
+            existing = _row(connection, """
+                SELECT id,analysis_id FROM analysis_requests
+                WHERE event_id=:event AND actor_id=:actor AND idempotency_key=:key
+            """, event=event, actor=actor_id, key=idempotency)
         if existing is not None:
             if existing["analysis_id"] is not None:
-                return _saved(connection, existing["analysis_id"])
+                saved = _saved(connection, existing["analysis_id"])
+                return {**saved, "reused": True} if demo else saved
             attempt = inspect(connection, existing["id"])
             if attempt is not None and attempt["state"] in {"RESERVED", "DISPATCHING"}:
                 raise AnalysisBusy
             sent = attempt is not None and attempt["dispatched_at"] is not None
             return _complete(connection, existing["id"], event, actor_id, status="PROVIDER_UNAVAILABLE",
                              error="ANALYSIS_INTERRUPTED", inputs=source_ids if sent else (),
-                             quota_blocked=attempt is not None and attempt["state"] == "UNKNOWN")
+                             quota_blocked=attempt is not None and attempt["state"] == "UNKNOWN", demo=demo)
 
-        budget = budget_from_environment() if source_ids else None
         prompt, reserved = None, 0
         error = "PROVIDER_DISABLED"
-        if budget is not None:
-            if not cloud_allowed(connection, event, actor, "groq", MODEL, PURPOSE):
+        if budget is not None and source_ids:
+            if not demo and not cloud_allowed(connection, event, actor, "groq", MODEL, PURPOSE):
                 error = "CLOUD_TRANSFER_NOT_ALLOWED"
             else:
-                prompt = load_prompt()
+                prompt = load_prompt(demo=True) if demo else load_prompt()
                 error = "PROMPT_INTEGRITY_FAILURE"
                 if prompt is not None:
-                    reserved = request_reserve(groq_request(payload, prompt, budget.key))
+                    reserved = request_reserve(groq_request(payload, prompt, budget.key, demo=True)
+                                               if demo else groq_request(payload, prompt, budget.key))
+                    if demo and reserved != groq_demo.EVENTS[stop["state_record_id"]][1]:
+                        raise groq_demo.DemoNotAllowed
                     reserve(connection, request_id, budget, reserved)
 
         connection.execute(text("""
@@ -343,27 +404,36 @@ def analyze(engine, event_id, actor, idempotency_key: UUID | None = None, *, pro
                 "window": budget.window if reserved else None, "tokens": reserved})
         if not source_ids:
             return _complete(connection, request_id, event, actor_id, status="NEEDS_REVIEW",
-                             explanation="Добавьте свидетельства об остановке и уточните её причину.")
+                             explanation="Добавьте свидетельства об остановке и уточните её причину.", demo=demo)
         if not reserved:
             return _complete(connection, request_id, event, actor_id, status="PROVIDER_UNAVAILABLE",
-                             error=error)
+                             error=error, demo=demo)
 
     with engine.begin() as connection:
         connection.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": QUOTA_LOCK})
         expired = budget.until <= datetime.now(timezone.utc)
-        if expired or not cloud_allowed(connection, event, actor, "groq", MODEL, PURPOSE):
+        if demo:
+            try:
+                current = _demo_access(connection, event, stop["state_record_id"], actor, product_fingerprint)
+                allowed = current == permit
+            except groq_demo.DemoNotAllowed:
+                allowed = False
+        else:
+            allowed = not expired and cloud_allowed(connection, event, actor, "groq", MODEL, PURPOSE)
+        if expired or not allowed:
             finish(connection, request_id, reason="NOT_SENT")
             return _complete(connection, request_id, event, actor_id, status="PROVIDER_UNAVAILABLE",
-                             error="FREE_WINDOW_EXPIRED" if expired else "CLOUD_TRANSFER_NOT_ALLOWED")
+                             error="FREE_WINDOW_EXPIRED" if expired else "CLOUD_TRANSFER_NOT_ALLOWED", demo=demo)
         dispatch(connection, request_id, budget)
 
     unknown = blocked = False
     reason = None
     try:
         reply = provider(payload, prompt, budget) if provider else asyncio.run(_groq_request(payload, prompt, budget))
-        proposal = validate_reply(reply, payload, budget.key)
+        proposal = validate_reply(reply, payload, budget.key, demo=demo)
         outcome = {"status": proposal.status, "category": proposal.suggested_category,
-                   "explanation": proposal.explanation.strip(), "model": reply.model,
+                   # The existing product table requires a non-null value for successful rows.
+                   "explanation": "" if demo else proposal.explanation.strip(), "model": reply.model,
                    "actual_provider": "groq", "inputs": source_ids,
                    "cites": [opaque[item] for item in proposal.evidence_ids]}
     except ProviderFailure as exc:
@@ -386,5 +456,7 @@ def analyze(engine, event_id, actor, idempotency_key: UUID | None = None, *, pro
             outcome = {"status": "PROVIDER_UNAVAILABLE", "error": "ANALYSIS_INTERRUPTED",
                        "inputs": source_ids, "actual_provider": "groq", "quota_blocked": True}
         else:
+            if demo and reason is None:
+                reason = f"DEMO:{permit.permit.contract_sha256}:{permit.permit_sha256}"
             finish(connection, request_id, unknown=unknown, blocked=blocked, reason=reason)
-        return _complete(connection, request_id, event, actor_id, **outcome)
+        return _complete(connection, request_id, event, actor_id, demo=demo, **outcome)

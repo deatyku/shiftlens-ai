@@ -3,6 +3,7 @@
 from uuid import uuid4
 
 from sqlalchemy import text
+from backend.app.groq_demo import PROMPT_VERSION
 
 
 def store_evidence(connection, bundle, shift_id, intervals):
@@ -37,3 +38,14 @@ def read_evidence(connection, event_id, offset, local_time):
         "message_at": local_time(item["message_at"], offset), "start_at": local_time(item["start_at"], offset),
         "end_at": local_time(item["end_at"], offset), "matched_stop_count": item["matched_stop_count"],
     } for item in evidence]
+
+
+def attach_demo_citations(connection, result):
+    if result["prompt_version"] != PROMPT_VERSION:
+        return
+    result["explanation"] = None
+    result["cited_evidence"] = [dict(row) for row in connection.execute(text("""
+        SELECT r.record_id AS evidence_id, r.kind, r.body AS text
+        FROM stop_evidence e JOIN source_evidence r ON r.shift_id=e.shift_id AND r.record_id=e.record_id
+        WHERE e.event_id=:event AND r.record_id=ANY(:ids) ORDER BY r.record_id
+    """), {"event": result["event_id"], "ids": result["evidence_ids"]}).mappings()]

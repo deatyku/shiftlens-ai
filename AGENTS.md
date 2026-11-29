@@ -20,3 +20,8 @@
 18. Prefer simple, maintainable and reproducible solutions.
 19. Do not fabricate AI results or claim unverified functionality.
 20. Apply Superpowers workflows for planning, testing, debugging and code review.
+
+## Maintainer guidance
+
+- Add short comments where the source or meaning of a business metric is not evident. Reference the backend calculation, API field and database source. Keep presentation code free of duplicate business calculations.
+- Update relevant documentation and examples when changing metrics, API contracts, schemas or operating instructions.

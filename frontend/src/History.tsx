@@ -104,6 +104,8 @@ function Entry({ label, value }: { label: string; value: string }) {
   return <div><dt>{label}</dt><dd className={value === 'неизвестно' ? 'unknown-value' : ''}>{value}</dd></div>
 }
 
+// GET /api/v1/history/shifts/{id}/slow-cycles: oee/slow_cycles.py группирует смежные cycles
+// длиннее норматива внутри одного RUN из state_intervals. Экв. изделий = превышение в секундах × гнёзда / норматив цикла.
 function SlowCycles({ rows }: { rows: SlowSeries[] }) {
   return <section className="panel" id="slow-cycles" aria-labelledby="slow-cycles-heading">
     <h2 id="slow-cycles-heading">Серии замедленных циклов</h2>
@@ -138,6 +140,9 @@ function HistoryDetail({ id, token, onExpire }: Session & { id: string }) {
   if (!data) return <><h1>Подробности смены</h1><LoadState error={error} retry={retry} /></>
   const { shift, timeline, series } = data
   const { metrics, production, time, losses } = shift
+  // Детали истории: доля брака = rejected / produced из quality_summaries в указанном ею охвате.
+  // Наблюдаемое плановое время = плановое время − NO_SIGNAL из state_intervals. OEE для окна
+  // приходит в oee_percent, полный OEE при пропусках остаётся null в full_shift_oee_percent.
   const partial = metrics.scope === 'OBSERVED_WINDOW'
   const gaps = timeline.filter((row) => row.kind === 'NO_SIGNAL')
   return <>

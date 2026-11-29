@@ -44,6 +44,9 @@ def parse_confirmed_rpm(value: str) -> int:
 
 
 def _confirmed_window(connection, budget):
+    if getattr(budget, "demo", False):
+        # The separate demo permit authorizes a bounded local reserve, not a provider TPD balance.
+        return None, 1
     latest = _latest_reconciliation(connection)
     configured = getattr(budget, "rpm", None)
     if latest is None or latest["quota_window"] != budget.window or type(configured) is not int or configured <= 0:
@@ -59,9 +62,9 @@ def reserve(connection, request_id, budget, tokens):
     if budget.until <= datetime.now(timezone.utc) or not 1 <= tokens <= tpm:
         raise AnalysisQuotaExceeded
     latest, rpm = _confirmed_window(connection, budget)
-    cutoff = latest["verified_at"]
+    cutoff = latest["verified_at"] if latest is not None else None
     counts = _row(connection, """
-        SELECT count(*) FILTER (WHERE occurred_at > statement_timestamp()-interval '1 minute') AS rpm,
+        SELECT count(*) FILTER (WHERE occurred_at > statement_timestamp()-make_interval(secs=>:spacing)) AS rpm,
             coalesce(sum(reserved_tokens) FILTER (WHERE occurred_at > now()-interval '1 minute'),0) AS tpm,
             count(*) FILTER (WHERE quota_window=:window) AS rpd,
             coalesce(sum(reserved_tokens) FILTER (WHERE quota_window=:window),0) AS tpd,
@@ -72,7 +75,7 @@ def reserve(connection, request_id, budget, tokens):
             bool_or(state IN ('RESERVED','DISPATCHING')) AS pending,
             bool_or(blocked AND reconciled_at IS NULL) AS unreconciled
         FROM (SELECT *,greatest(created_at,dispatched_at) AS occurred_at FROM groq_quota_attempts) attempts
-    """, window=budget.window, cutoff=cutoff)
+    """, window=budget.window, cutoff=cutoff, spacing=61 if getattr(budget, "demo", False) else 60)
     if counts["unreconciled"]:
         raise AnalysisQuotaExceeded
     if counts["pending"]:
@@ -81,8 +84,8 @@ def reserve(connection, request_id, budget, tokens):
             or counts["rolling_rpd"] >= FREE_RPD or counts["rolling_tpd"] + tokens > FREE_TPD
             or counts["rpd"] >= budget.requests or counts["tpd"] + tokens > budget.tokens):
         raise AnalysisQuotaExceeded
-    if (counts["since_verified_requests"] >= latest["remaining_requests"]
-            or counts["since_verified_tokens"] + tokens > latest["remaining_tokens"]):
+    if latest is not None and (counts["since_verified_requests"] >= latest["remaining_requests"]
+                               or counts["since_verified_tokens"] + tokens > latest["remaining_tokens"]):
         raise AnalysisQuotaExceeded
     connection.execute(text("""
         INSERT INTO groq_quota_attempts (id,quota_window,reserved_tokens,state)
@@ -97,8 +100,8 @@ def dispatch(connection, request_id, budget):
     _, rpm = _confirmed_window(connection, budget)
     recent = _row(connection, """
         SELECT count(*) AS total FROM groq_quota_attempts
-        WHERE id<>:id AND greatest(created_at,dispatched_at) > statement_timestamp()-interval '1 minute'
-    """, id=request_id)
+        WHERE id<>:id AND greatest(created_at,dispatched_at) > statement_timestamp()-make_interval(secs=>:spacing)
+    """, id=request_id, spacing=61 if getattr(budget, "demo", False) else 60)
     if recent["total"] >= rpm:
         raise AnalysisQuotaExceeded
     transition = _row(connection, """

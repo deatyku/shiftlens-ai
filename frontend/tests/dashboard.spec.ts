@@ -69,6 +69,49 @@ async function fixture(page: Page, shouldFail = () => false) {
   return () => protectedWrites
 }
 
+test('демо показывает NEEDS_REVIEW и маркирует сохранённый ответ без повторной отправки', async ({ page }) => {
+  test.skip(process.env.VITE_AI_DEMO_ENABLED !== 'true')
+  const decisionWrites = await fixture(page)
+  const original = 'Сырьё  поступило к концу остановки.\nОператор:  «Пуск».'
+  const result = {
+    analysis_id: 'demo-result', status: 'NEEDS_REVIEW', result_origin: 'MODEL', suggested_category: null,
+    explanation: null, evidence_ids: ['C-1'], model: 'openai/gpt-oss-20b',
+    cited_evidence: [{ evidence_id: 'C-1', kind: 'CONTROLLER_MESSAGE', text: original }],
+    prompt_version: 'groq-evidence-first-v2-demo', analyzed_at: clock('10:11'), error_code: null,
+  }
+  let sends = 0
+  await page.route('**/api/v1/stop-events/stop-one', (route) => sends ? route.fulfill({ json: {
+    ...stops[0], evidence: [], current_decision: null, decision_version: 0,
+    latest_demo_analysis: result, latest_analysis: result,
+  } }) : route.fallback())
+  await page.route(/\/api\/v1\/stop-events\/stop-one\/analyses\?demo=true$/, (route) => {
+    expect(route.request().method()).toBe('POST')
+    sends++
+    return route.fulfill({ status: 201, json: result })
+  })
+  await page.goto('/')
+  await page.getByText('Доступ по токену').click()
+  await page.getByLabel('Токен доступа').fill('fixture-token')
+  await page.getByRole('button', { name: 'Войти' }).click()
+  const open = page.getByRole('button', { name: 'Открыть остановку 09:40–10:10' })
+  await open.click()
+  await expect(page.getByText('Демонстрационный AI-анализ. Полная квалификация модели не завершена. Решение принимает мастер')).toBeVisible()
+  await page.getByRole('button', { name: 'Запросить анализ' }).click()
+  await expect(page.getByText('Нужна проверка мастера')).toBeVisible()
+  const quote = page.getByRole('list', { name: 'Исходные свидетельства анализа' }).locator('blockquote')
+  await expect(quote).toBeVisible()
+  expect(await quote.textContent()).toBe(original)
+  await expect(page.getByLabel('Категория')).toHaveValue('')
+  await expect(page.getByText('Повторное использование сохранённого ответа Groq.')).toHaveCount(0)
+  await page.getByRole('button', { name: 'Закрыть' }).click()
+  await open.click()
+  await expect(page.getByText('Повторное использование сохранённого ответа Groq.')).toBeVisible()
+  expect(await quote.textContent()).toBe(original)
+  await expect(page.getByText('76,00 %')).toBeVisible()
+  expect(sends).toBe(1)
+  expect(decisionWrites()).toBe(0)
+})
+
 test('разбор смены и источники доступны с клавиатуры', async ({ page }) => {
   const writes = await fixture(page)
   await page.goto('/')

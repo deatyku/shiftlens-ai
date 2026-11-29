@@ -1,0 +1,2 @@
+machine_id,shift_id,record_id,time,message
+TPA-DEMO,DEMO-INSUFFICIENT,DEMO-A0,2026-11-01T16:01:04+05:00,Зафиксировано прерывание цикла. Диагностический код и причина отсутствуют.

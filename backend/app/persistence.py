@@ -13,7 +13,8 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.exc import SQLAlchemyError
 
 from backend.app.oee import OeeResult, display, ratio
-from backend.app.stop_evidence import read_evidence, store_evidence
+from backend.app.stop_evidence import attach_demo_citations, read_evidence, store_evidence
+from backend.app.groq_demo import FIXTURE_BUNDLE, PROMPT_VERSION as DEMO_PROMPT_VERSION
 
 
 class ImportConflict(Exception):
@@ -257,7 +258,9 @@ def store_history_import(engine, history, actor_id):
 _SHIFT_QUERY = """
     SELECT s.* FROM shifts s JOIN imports i ON i.id = s.import_id
     WHERE (:maintainer OR (s.machine_id = 'TPA-01' AND s.source_shift_id = 'S01'
-        AND i.bundle_sha256 = ANY(CAST(:public_digests AS text[]))))
+        AND i.bundle_sha256 = ANY(CAST(:public_digests AS text[])))
+        OR (:demo_master AND s.machine_id = 'TPA-DEMO' AND s.source_shift_id = 'DEMO-INSUFFICIENT'
+        AND i.bundle_sha256 = :demo_bundle))
 """
 _METRIC_JOIN = """
     LEFT JOIN quality_summaries q ON q.shift_id = s.id
@@ -280,7 +283,9 @@ _REASON_FIELDS = {
 def _access(actor):
     digests = os.environ.get("PUBLIC_BUNDLE_SHA256", "")
     return {"maintainer": _role(actor, "MAINTAINER"),
-            "public_digests": [digest.strip() for digest in digests.split(",") if digest.strip()]}
+            "public_digests": [digest.strip() for digest in digests.split(",") if digest.strip()],
+            "demo_master": _role(actor, "MASTER") and os.environ.get("SHIFTLENS_GROQ_DEMO_FIXTURE_VISIBLE") == "1",
+            "demo_bundle": FIXTURE_BUNDLE}
 
 
 def _shift_scope(actor, history_scope):
@@ -461,12 +466,14 @@ def read_stops(engine, shift_id, actor=None):
                 for row in _stop_rows(connection, shift_id)]
 
 
-def _latest_analysis(connection, event_id):
+def _latest_analysis(connection, event_id, *, demo_only=False):
     run = _row(connection, """
         SELECT id, event_id, requested_provider, actual_provider, model, analyzed_at, prompt_version,
             result_origin, status, suggested_category, explanation, error_code
-        FROM ai_analyses WHERE event_id=:id ORDER BY analyzed_at DESC,id LIMIT 1
-    """, id=event_id)
+        FROM ai_analyses WHERE event_id=:id
+          AND (NOT :demo_only OR (prompt_version=:demo_prompt AND result_origin='MODEL'))
+        ORDER BY analyzed_at DESC,id LIMIT 1
+    """, id=event_id, demo_only=demo_only, demo_prompt=DEMO_PROMPT_VERSION)
     if run is None:
         return None
     links = _rows(connection, "SELECT record_id,use_kind FROM ai_evidence WHERE analysis_id=:id ORDER BY record_id",
@@ -479,6 +486,7 @@ def _latest_analysis(connection, event_id):
         input_evidence_ids=[link["record_id"] for link in links if link["use_kind"] == "INPUT"],
         requires_review=run["status"] != "SUGGESTED",
     )
+    attach_demo_citations(connection, result)
     return result
 
 
@@ -494,6 +502,8 @@ def read_stop(engine, event_id, actor=None):
         result["evidence"] = read_evidence(connection, event_id, offset, _local)
         if _role(actor, "MASTER"):
             result["latest_analysis"] = _latest_analysis(connection, event_id)
+            if os.environ.get("SHIFTLENS_GROQ_DEMO_FIXTURE_VISIBLE") == "1":
+                result["latest_demo_analysis"] = _latest_analysis(connection, event_id, demo_only=True)
         return result
 
 
