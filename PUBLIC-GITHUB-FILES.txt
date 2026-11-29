@@ -51,6 +51,7 @@ docs/PILOT.md
 docs/PUBLIC-FINAL-ACCEPTANCE.md
 docs/RELEASE-DATA-PLAN.md
 docs/REQUIREMENTS.md
+docs/SCALABILITY-REPORT.md
 docs/TESTING.md
 docs/ai/prompts/groq-evidence-first-v2-demo.txt
 docs/ai/prompts/groq-product-evidence-v1.txt
