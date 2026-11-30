@@ -2,7 +2,8 @@ Public parent revision: b784aabad672fd5e8e1b9928e51d5408abf6b494
 Accepted production candidate tree: 37afbb7a447e0f0d1c90021f04e178c0a0824f4a
 Database revision: 0005_history_read_grants
 Evidence-First fingerprint: c9a3fbfd70cacbd70aeb0052f6b7f720239b102c3d428d9cffe18292ecd841ff
-Production deployment: 8f42a347-6408-4518-aead-2c418e3ec6c9
+Production source commit: 4d796a42e68b0604ef4254cac2c39b999295c95a
+Production deployment: e0db7c32-4654-4d3d-b833-bb0d9c276499
 VITE_AI_ANALYSIS_ENABLED=false
 VITE_AI_DEMO_ENABLED=true
 APPROVED_REPORT_SHA256=None

@@ -1,6 +1,14 @@
 # Публичная приёмка ShiftLens AI
 
-**PASS**, 30 ноября 2026 года. Cloudflare Pages Production deployment `8f42a347-6408-4518-aead-2c418e3ec6c9`. [Прототип](https://shiftlens-ai.pages.dev/) · [Готовность API](https://larptop.taile2877a.ts.net/readyz) · [Маршрут эксперта](JURY-GUIDE.md)
+**PASS**, 30 ноября 2026 года. Действующий Cloudflare Pages Production deployment — `e0db7c32-4654-4d3d-b833-bb0d9c276499`. [Прототип](https://shiftlens-ai.pages.dev/) · [Готовность API](https://shiftlens-cloud-rehearsal.onrender.com/readyz) · [Маршрут эксперта](JURY-GUIDE.md)
+
+## Переключение на Render
+
+Перед переключением совпали контрольные суммы всех 24 таблиц, в том числе 13 записей журнала Groq. Сохранены два закрытых снимка. На основном URL и облачном API после остановки домашнего FastAPI, PostgreSQL, Docker Desktop и маршрута Funnel подтверждены S01, оба экспертных доступа, десять смен и три сохранённых ответа с пятью цитатами. Новых отправок Groq не было, начисления Render — 0 ₸.
+
+## Приёмка приложения до переключения
+
+Ниже приведены проверки принятой версии на прежнем домашнем контуре `8f42a347-6408-4518-aead-2c418e3ec6c9`.
 
 | Проверка | Результат |
 | --- | --- |

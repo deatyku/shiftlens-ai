@@ -7,8 +7,7 @@
 ```mermaid
 flowchart LR
     B[Браузер посетителя или мастера] --> F[React + TypeScript + Vite]
-    F -->|HTTPS REST| T[Tailscale Funnel]
-    T --> A[FastAPI на компьютере владельца]
+    F -->|HTTPS REST| A[FastAPI на Render Free]
     subgraph Backend[Модульный монолит]
       A --> I[Import]
       A --> O[OEE]
@@ -20,11 +19,11 @@ flowchart LR
       S --> D
       Z --> D
     end
-    D -->|SQLAlchemy| N[(PostgreSQL)]
-    P -. отдельный дневной допуск .-> G[Groq]
+    D -->|SQLAlchemy и TLS verify-full| N[(Render PostgreSQL 16)]
+    P -. сохранённые ответы .-> N
 ```
 
-На публичном стенде Cloudflare Pages раздаёт frontend. Tailscale Funnel передаёт HTTPS на локальный FastAPI. PostgreSQL 16 работает на той же машине без публичного порта. Render и Neon — исторический вариант. Локально Docker Compose поднимает PostgreSQL, а FastAPI и React запускаются отдельными процессами. Хронология использует Apache ECharts. FastAPI описывает контракт в OpenAPI, Pydantic валидирует границы, SQLAlchemy Core обеспечивает явные SQL-запросы и транзакции, Alembic управляет миграциями. Публичный контур использует отдельную локальную базу с единым журналом квоты. [Развёртывание](DEPLOYMENT.md)
+Публичный стенд использует Cloudflare Pages, FastAPI на Render и Render PostgreSQL 16. PostgreSQL принимает подключения с разрешённых сетей Render. Runtime проверяет цепочку TLS и имя сервера. Сохранённые ответы и единый журнал квоты находятся в той же базе. Новые запросы Groq отключены. Локально Docker Compose поднимает PostgreSQL, а FastAPI и React запускаются отдельными процессами. Хронология использует Apache ECharts. FastAPI описывает контракт в OpenAPI, Pydantic валидирует границы, SQLAlchemy Core обеспечивает явные SQL-запросы и транзакции, Alembic управляет миграциями. [Развёртывание](DEPLOYMENT.md)
 
 | Модуль | Вход и выход | Граница ответственности |
 |---|---|---|
