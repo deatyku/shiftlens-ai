@@ -8,7 +8,7 @@ test('история из PostgreSQL для ограниченного чтен�
   test.skip(!token || !screenshots, 'Требуются отдельный локальный API, временный читатель и каталог снимков.')
   if (!token || !screenshots) return
   await page.goto('/#history')
-  await page.getByText('Доступ по токену').click()
+  await page.getByRole('button', { name: 'История смен', exact: true }).click()
   await page.getByLabel('Токен доступа').fill(token)
   await page.getByRole('button', { name: 'Войти' }).click()
   await expect(page.getByText('Показано 1–5 из 10')).toBeVisible()

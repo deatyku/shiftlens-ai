@@ -1,5 +1,10 @@
 import { expect, test } from '@playwright/test'
 
+test.beforeEach(async ({ page }) => {
+  await page.route('**/api/v1/access', (route) => route.fulfill({ json: { master: false, history: true } }))
+  await page.route('**/api/v1/shifts', (route) => route.fulfill({ json: { items: [] } }))
+})
+
 const s06 = '86ccdf52-cb9b-48a2-8500-4bff397bfdd6'
 const s10 = 'f10fe826-18cc-4f5f-85ec-3dc7cd779678'
 const at = (hour: string) => '2026-11-05T' + hour + '+05:00'
@@ -59,7 +64,7 @@ test('история фильтруется на сервере и различ�
   await page.goto('/#history')
   await expect(page.getByRole('heading', { name: 'История смен' })).toBeVisible()
   await expect(page.getByText('Войдите по токену, чтобы открыть историю смен.')).toBeVisible()
-  await page.locator('summary.access-btn').click()
+  await page.getByRole('button', { name: 'История смен', exact: true }).click()
   await page.getByLabel('Токен доступа').fill('fixture-reader')
   await page.getByRole('button', { name: 'Войти' }).click()
   await page.getByRole('link', { name: 'Открыть S06' }).click()
@@ -92,7 +97,7 @@ test('история фильтруется на сервере и различ�
   await expect(page.getByText('100 мин', { exact: true }).first()).toBeVisible()
   await page.getByRole('button', { name: 'Завершить сеанс' }).click()
   await expect(page.getByText('78,77 %', { exact: true })).toHaveCount(0)
-  await expect(page.getByText('Войдите по токену, чтобы открыть историю смен.')).toBeVisible()
+  await expect(page.getByText('Нет доступной смены.', { exact: false })).toBeVisible()
 })
 
 
@@ -109,7 +114,7 @@ for (const [status, message] of accessErrors) {
   test('история обрабатывает HTTP ' + status, async ({ page }) => {
     await page.route('**/api/v1/history/**', (route) => route.fulfill({ status, json: {} }))
     await page.goto('/#history/' + s10)
-    await page.getByText('Доступ по токену').click()
+    await page.getByRole('button', { name: 'История смен', exact: true }).click()
     await page.getByLabel('Токен доступа').fill('fixture-error-token')
     await page.getByRole('button', { name: 'Войти' }).click()
     await expect(page.getByRole('alert')).toHaveText(message)
@@ -132,7 +137,7 @@ test('смена токена отменяет чтение и не показы
   })
   await page.goto('/#history')
   const signIn = async (credential: string) => {
-    await page.getByText('Доступ по токену').click()
+    await page.getByRole('button', { name: 'История смен', exact: true }).click()
     await page.getByLabel('Токен доступа').fill(credential)
     await page.getByRole('button', { name: 'Войти' }).click()
   }

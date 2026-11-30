@@ -1,9 +1,12 @@
 from datetime import datetime, timedelta
+from dataclasses import replace
 from hashlib import sha256
 import json
 from pathlib import Path
 from uuid import uuid4
 
+import httpx2
+import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import text
 
@@ -18,7 +21,8 @@ def test_demo_release_uses_separate_durable_daily_windows():
     assert groq_demo.quota_window("jury", day3) == "groq-demo-evidence-v2-20261203"
     assert groq_demo.quota_window("jury", day2 + timedelta(days=2)) is None
     assert groq_demo.quota_window("acceptance", day2) is None
-    assert groq_demo.quota_window("acceptance", day2 - timedelta(days=1)) == groq_demo.ACCEPTANCE_WINDOW
+    contract = "0" * 64
+    assert groq_demo.quota_window("acceptance", day2 - timedelta(days=1), contract) == groq_demo.acceptance_window(contract)
 
 
 def test_demo_uses_real_stop_workflow_and_separate_admission(db, bundle, monkeypatch, tmp_path):
@@ -59,8 +63,8 @@ def test_demo_uses_real_stop_workflow_and_separate_admission(db, bundle, monkeyp
     def arm(record):
         stage_file.write_text(json.dumps({"event": record, "permit_sha256": sha256(permit_file.read_bytes()).hexdigest()}))
 
-    def permit(stage, events, acceptance=None):
-        raw = json.dumps({"purpose": groq_demo.PURPOSE, "stage": stage, "contract_sha256": contract,
+    def permit(stage, events, acceptance=None, contract_value=contract):
+        raw = json.dumps({"purpose": groq_demo.PURPOSE, "stage": stage, "contract_sha256": contract_value,
                           "approved_by": "test-owner", "starts_at": current.isoformat(),
                           "expires_at": (current + timedelta(hours=1)).isoformat(),
                           "events": events, "acceptance_sha256": acceptance}).encode()
@@ -71,18 +75,21 @@ def test_demo_uses_real_stop_workflow_and_separate_admission(db, bundle, monkeyp
 
     calls = []
 
-    async def mock_groq(payload, prompt, budget):
-        calls.append(analysis.request_reserve(analysis.groq_request(payload, prompt, budget.key, demo=True)))
+    def mock_groq(request):
+        calls.append(analysis.request_reserve(request))
+        wire = json.loads(request.content)
+        payload = json.loads(wire["messages"][1]["content"])
         source = payload["evidence"][0]["text"]
-        category = "BREAKDOWN" if "давления" in source else "MATERIAL_WAIT" if "бункере" in source else None
-        return analysis.ProviderReply(json.dumps({
-            "suggested_category": category,
-            "status": "SUGGESTED" if category else "NEEDS_REVIEW",
-            "requires_review": category is None,
-            "evidence_ids": [row["evidence_id"] for row in payload["evidence"]],
-        }), analysis.MODEL)
+        category = ("BREAKDOWN" if "давления" in source else
+                    "MATERIAL_WAIT" if "бункере" in source else None)
+        result = {"suggested_category": category, "status": "SUGGESTED" if category else "NEEDS_REVIEW",
+                  "requires_review": category is None,
+                  "evidence_ids": [row["evidence_id"] for row in payload["evidence"]]}
+        return httpx2.Response(200, json={"model": analysis.MODEL, "choices": [{
+            "finish_reason": "stop", "message": {"role": "assistant", "content": json.dumps(result)}
+        }]})
 
-    monkeypatch.setattr(analysis, "_groq_request", mock_groq)
+    monkeypatch.setattr(analysis.httpx2, "AsyncHTTPTransport", lambda **_: httpx2.MockTransport(mock_groq))
     master = auth("master")
     shift = f"/api/v1/shifts/{s01_id}"
     fixture_shift = f"/api/v1/shifts/{fixture_id}"
@@ -103,12 +110,45 @@ def test_demo_uses_real_stop_workflow_and_separate_admission(db, bundle, monkeyp
         assert ask(second).status_code == 403
         assert ask(first, demo=False).json()["error_code"] == "PROVIDER_DISABLED"
         assert calls == []
+        old_contract = "6ac828e602466e0b365d8784b9ce11998f533907b9f159066bd0c8c05d68d490"
+        assert contract != old_contract
+        permit("acceptance", list(groq_demo.EVENTS), contract_value=old_contract)
+        arm("S01-D0")
+        assert ask(first).status_code == 403 and calls == []
+        stage_file.unlink()
+
         permit("acceptance", list(groq_demo.EVENTS))
         assert ask(first).status_code == 403 and calls == []
         arm("S01-D0")
+        old_id, old_request = uuid4(), uuid4()
+        with db.begin() as conn:
+            first_id = first["event_id"]
+            actor_id = persistence.lookup_actor(db, "local-test-master")["id"]
+            old = {"analysis": old_id, "request": old_request, "event": first_id, "actor": actor_id,
+                   "key": uuid4(), "model": analysis.MODEL, "prompt": groq_demo.PROMPT_VERSION,
+                   "reason": "DEMO:" + "6ac828e602466e0b365d8784b9ce11998f533907b9f159066bd0c8c05d68d490" + ":accepted"}
+            conn.execute(text("""
+                INSERT INTO ai_analyses (id,event_id,actor_id,requested_provider,actual_provider,model,
+                    analyzed_at,prompt_version,result_origin,status,suggested_category,explanation)
+                VALUES (:analysis,:event,:actor,'groq','groq',:model,now(),:prompt,'MODEL','SUGGESTED','BREAKDOWN','')
+            """), old)
+            conn.execute(text("""
+                INSERT INTO analysis_requests (id,event_id,actor_id,idempotency_key,analysis_id,quota_window,reserved_tokens)
+                VALUES (:request,:event,:actor,:key,:analysis,'groq-demo-evidence-v2-acceptance',5396)
+            """), old)
+            conn.execute(text("""
+                INSERT INTO groq_quota_attempts (id,quota_window,reserved_tokens,state,
+                    created_at,dispatched_at,finished_at,reason)
+                VALUES (:request,'groq-demo-evidence-v2-acceptance',5396,'COMPLETED',now(),now(),now(),:reason)
+            """), old)
+        assert ask(first).status_code == 429 and calls == []
+        with db.begin() as conn:
+            conn.execute(text("""UPDATE groq_quota_attempts SET created_at=now()-interval '2 minutes',
+                              dispatched_at=now()-interval '2 minutes' WHERE id=:id"""), {"id": old_request})
         result = ask(first)
         assert result.status_code == 201, result.text
         accepted = [result.json()]
+        assert accepted[0]["analysis_id"] != str(old_id)
         assert result.json()["suggested_category"] == "BREAKDOWN"
         assert result.json()["actual_provider"] == "groq"
         assert ask(first).json()["reused"] is True and calls == [5396]
@@ -155,6 +195,19 @@ def test_demo_uses_real_stop_workflow_and_separate_admission(db, bundle, monkeyp
         assert after["metrics"] == before["metrics"] and after["time"] == before["time"]
         assert client.get(event(first), headers=master).json()["current_decision"]["category"] == "BREAKDOWN"
 
+        with db.begin() as conn:
+            conn.exec_driver_sql("UPDATE groq_quota_attempts SET created_at=now()-interval '2 minutes', dispatched_at=now()-interval '2 minutes'")
+        budget = analysis.Budget("synthetic", groq_demo.acceptance_window(contract), 3, 16029,
+                                 current + timedelta(minutes=10), demo=True)
+        for capped in (replace(budget, tokens=200000), replace(budget, requests=4)):
+            with pytest.raises(analysis.AnalysisQuotaExceeded), db.begin() as conn:
+                groq_quota.reserve(conn, uuid4(), capped, 1)
+        current += timedelta(hours=1)
+        assert ask(first).status_code == 403 and calls == [5396, 5363, 5270]
+        with db.begin() as conn:
+            assert conn.scalar(text("SELECT analysis_id FROM analysis_requests WHERE id=:id"),
+                               {"id": old_request}) == old_id
+
         current = datetime.fromisoformat("2026-12-02T10:00:00+05:00")
         permit("jury", list(groq_demo.EVENTS))
         assert ask(first).status_code == 403
@@ -162,8 +215,14 @@ def test_demo_uses_real_stop_workflow_and_separate_admission(db, bundle, monkeyp
         acceptance = json.dumps({"contract_sha256": contract, "accepted_by": "test-owner", "amount_kzt": "0",
                                  "checks": dict.fromkeys(groq_demo.ACCEPTANCE_CHECKS, True),
                                  "analysis_ids": [result["analysis_id"] for result in accepted]}).encode()
-        acceptance_file.write_bytes(acceptance)
         monkeypatch.setenv("SHIFTLENS_GROQ_DEMO_ACCEPTANCE", str(acceptance_file))
+        forged = json.loads(acceptance)
+        forged["analysis_ids"][0] = str(old_id)
+        substituted = json.dumps(forged).encode()
+        acceptance_file.write_bytes(substituted)
+        permit("jury", list(groq_demo.EVENTS), sha256(substituted).hexdigest())
+        assert ask(first).status_code == 403 and calls == [5396, 5363, 5270]
+        acceptance_file.write_bytes(acceptance)
         permit("jury", list(groq_demo.EVENTS), sha256(acceptance).hexdigest())
         with db.begin() as conn:
             conn.exec_driver_sql("UPDATE groq_quota_attempts SET created_at=now()-interval '2 minutes', dispatched_at=now()-interval '2 minutes'")

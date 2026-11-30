@@ -10,7 +10,7 @@ const conflictToken = process.env.SHIFTLENS_CONFLICT_MASTER_TOKEN
 const conflictScreenshots = process.env.SHIFTLENS_CONFLICT_SCREENSHOTS_DIR
 
 async function signIn(page: Page, credential: string) {
-  await page.getByText('Доступ по токену').click()
+  await page.getByRole('button', { name: 'Мастер', exact: true }).click()
   await page.getByLabel('Токен доступа').fill(credential)
   await page.getByRole('button', { name: 'Войти' }).click()
 }

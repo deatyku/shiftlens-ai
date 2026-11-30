@@ -27,3 +27,6 @@ frontend/src/api.ts text eol=lf
 scripts/evidence-first-browser.cjs text eol=lf
 scripts/read_evidence_first.py text eol=lf
 docs/demo-fixture/*.csv -text
+
+# Preserve the predeclared synthetic conflict input bytes.
+tests/fixtures/admission-conflict/*.csv -text

@@ -15,13 +15,49 @@ const categories: Record<Category, string> = {
   BREAKDOWN: 'Поломка', CHANGEOVER: 'Переналадка', MATERIAL_WAIT: 'Ожидание сырья', OTHER: 'Иное',
 }
 
-function Header({ token, onToken, history }: { token: string; onToken: (value: string) => void; history: boolean }) {
+type AccessMode = 'master' | 'history'
+type AccessSession = { mode: AccessMode; token: string }
+const accessLabels: Record<AccessMode, string> = { master: 'Мастер', history: 'История смен' }
+const storageKey = 'shiftlens-tab-access'
+
+function savedAccess(): AccessSession | null {
+  try {
+    const value = JSON.parse(sessionStorage.getItem(storageKey) ?? 'null')
+    return value && (value.mode === 'master' || value.mode === 'history')
+      && typeof value.token === 'string' && value.token.length <= 512 && value.token.length > 0 ? value : null
+  } catch { return null }
+}
+
+function storeAccess(access: AccessSession | null) {
+  try {
+    if (access) sessionStorage.setItem(storageKey, JSON.stringify(access))
+    else sessionStorage.removeItem(storageKey)
+  } catch { /* Storage may be disabled. The current tab can still use memory. */ }
+}
+
+function Header({ access, mode, selectMode, signIn, pending, history }: {
+  access: AccessSession | null; mode: AccessMode | null
+  selectMode: (mode: AccessMode | null) => void
+  signIn: (access: AccessSession, remember: boolean) => Promise<void>
+  pending: boolean; history: boolean
+}) {
   const [input, setInput] = useState('')
-  function signIn(event: FormEvent<HTMLFormElement>) {
+  const [remember, setRemember] = useState(false)
+  useEffect(() => {
+    if (access) {
+      setInput('')
+      setRemember(false)
+    }
+  }, [access])
+
+  function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (!input.trim()) return
-    onToken(input.trim())
+    if (mode && input.trim()) void signIn({ mode, token: input.trim() }, remember)
+  }
+  function choose(next: AccessMode | null) {
     setInput('')
+    setRemember(false)
+    selectMode(next)
   }
   return <header className="bar">
     <div className="bar-inner">
@@ -34,14 +70,23 @@ function Header({ token, onToken, history }: { token: string; onToken: (value: s
         <a href="#history" aria-current={history ? 'page' : undefined}>История смен</a>
       </nav>
       <div className="session-access">
-        {token
-          ? <button className="access-btn" onClick={() => onToken('')}>Завершить сеанс</button>
-          : <details className="access"><summary className="access-btn">Доступ по токену</summary><form onSubmit={signIn}>
+        <div className="access-modes" role="group" aria-label="Режим доступа">
+          <button type="button" className="access-btn" aria-pressed={!mode} onClick={() => choose(null)}>Посетитель</button>
+          <button type="button" className="access-btn" aria-pressed={mode === 'master'}
+            onClick={() => choose('master')}>{accessLabels.master}</button>
+          <button type="button" className="access-btn" aria-pressed={mode === 'history'}
+            onClick={() => choose('history')}>{accessLabels.history}</button>
+        </div>
+        {access ? <button type="button" className="access-btn" onClick={() => choose(null)}>Завершить сеанс</button>
+          : mode && <form className="access-form" onSubmit={submit}>
+            <p>Код выдаёт организатор демонстрации.</p>
             <label htmlFor="token">Токен доступа</label>
             <input id="token" type="password" value={input} onChange={(event) => setInput(event.target.value)}
-              required autoComplete="off" spellCheck={false} />
-            <button className="button">Войти</button>
-          </form></details>}
+              required maxLength={512} autoComplete="off" spellCheck={false} />
+            <label className="remember-access"><input type="checkbox" checked={remember}
+              onChange={(event) => setRemember(event.target.checked)} /> Сохранить доступ при обновлении этой вкладки</label>
+            <button className="button" disabled={pending}>{pending ? 'Проверяем доступ…' : 'Войти'}</button>
+          </form>}
       </div>
     </div>
   </header>
@@ -119,10 +164,26 @@ function AnalysisSummary({ analysis }: { analysis?: Analysis | null }) {
   return <>
     <p><b>{analysis.status === 'NEEDS_REVIEW' ? 'Нужна проверка мастера' : 'Предложенная причина'}</b>
       {analysis.suggested_category ? ' · ' + categories[analysis.suggested_category] : ''}</p>
+    {analysis.status === 'SUGGESTED' && analysis.suggested_category && <p>
+      {analysis.cited_evidence?.length
+        ? 'Предложение «' + categories[analysis.suggested_category] + '» опирается на источники ниже. Причину подтверждает мастер.'
+        : 'К предложенной категории не приложены дословные цитаты. Проверьте исходные записи остановки.'}
+    </p>}
+    {analysis.status === 'NEEDS_REVIEW' && <div>
+      <p>По выбранным свидетельствам причина не подтверждена.</p>
+      <h4>Что уточнить мастеру</h4>
+      <ul>
+        <li>Какое событие непосредственно предшествовало остановке?</li>
+        <li>{analysis.cited_evidence?.length
+          ? 'Какую запись и отметку времени можно сверить с журналом смены?'
+          : 'Какая запись контроллера или заметка оператора может уточнить причину?'}</li>
+        <li>Что подтвердил оператор на месте?</li>
+      </ul>
+    </div>}
     {analysis.explanation && <p>{analysis.explanation}</p>}
     {!!analysis.cited_evidence?.length && <ul aria-label="Исходные свидетельства анализа">
       {analysis.cited_evidence.map(source => <li key={source.evidence_id} data-evidence-id={source.evidence_id}>
-        <span className="evidence-meta">{source.evidence_id}</span>
+        <span className="evidence-meta">{source.kind === 'CONTROLLER_MESSAGE' ? 'Сообщение контроллера · ' : source.kind === 'SUPERVISOR_NOTE' ? 'Заметка мастера · ' : ''}{source.evidence_id}</span>
         <blockquote style={{ whiteSpace: 'pre-wrap' }}>{source.text}</blockquote>
       </li>)}
     </ul>}
@@ -323,10 +384,14 @@ export function App() {
   const [status, setStatus] = useState<'loading' | 'ready' | 'empty' | 'error'>('loading')
   const [error, setError] = useState('')
   const [authMessage, setAuthMessage] = useState('')
-  const [token, setToken] = useState('')
+  const [access, setAccess] = useState<AccessSession | null>(null)
+  const [mode, setMode] = useState<AccessMode | null>(null)
+  const [pending, setPending] = useState(false)
+  const verification = useRef<AbortController | null>(null)
   const [session, setSession] = useState(0)
   const [hash, setHash] = useState(() => window.location.hash)
   const history = hash === '#history' || hash.startsWith('#history/')
+  const token = access?.mode === (history ? 'history' : 'master') ? access.token : ''
   useEffect(() => {
     const update = () => setHash(window.location.hash)
     window.addEventListener('hashchange', update)
@@ -344,18 +409,81 @@ export function App() {
   }, [])
   const closeStop = useCallback(() => { setStop(null); previousFocus.current?.focus() }, [])
   const refresh = useCallback(() => setRevision((previous) => previous + 1), [])
-  const changeToken = useCallback((value: string) => {
+  const changeAccess = useCallback((value: AccessSession | null) => {
     setAuthMessage('')
-    setToken(value)
+    setAccess(value)
     setSession((previous) => previous + 1)
     setStop(null)
     setData(null)
     setStatus('loading')
   }, [])
   const expireToken = useCallback((message: string) => {
-    changeToken('')
+    storeAccess(null)
+    changeAccess(null)
     setAuthMessage(message)
-  }, [changeToken])
+  }, [changeAccess])
+
+  const signIn = useCallback(async (candidate: AccessSession, remember: boolean) => {
+    verification.current?.abort()
+    const controller = new AbortController()
+    verification.current = controller
+    setMode(candidate.mode)
+    setPending(true)
+    setAuthMessage('')
+    try {
+      const allowed = await request<{ master: boolean; history: boolean }>('/access', candidate.token,
+        { signal: controller.signal, cache: 'no-store' })
+      if (controller.signal.aborted) return
+      if (allowed[candidate.mode] !== true) {
+        storeAccess(null)
+        setAuthMessage('Код не даёт доступа для режима «' + accessLabels[candidate.mode] + '».')
+        return
+      }
+      storeAccess(remember ? candidate : null)
+      changeAccess(candidate)
+      if (candidate.mode === 'history') {
+        if (!window.location.hash.startsWith('#history')) window.location.hash = 'history'
+      } else if (window.location.hash.startsWith('#history')) {
+        window.location.hash = 'overview'
+      }
+    } catch (issue) {
+      if (controller.signal.aborted) return
+      const invalid = issue instanceof ApiError && issue.status === 401
+      if (invalid) storeAccess(null)
+      setAuthMessage(invalid ? issue.message : 'Не удалось проверить доступ. Попробуйте ещё раз.')
+    } finally {
+      if (verification.current === controller) {
+        verification.current = null
+        setPending(false)
+      }
+    }
+  }, [changeAccess])
+
+  useEffect(() => {
+    const saved = savedAccess()
+    if (saved) void signIn(saved, true)
+    return () => { verification.current?.abort(); verification.current = null }
+  }, [signIn])
+
+  function selectMode(next: AccessMode | null) {
+    verification.current?.abort()
+    verification.current = null
+    setPending(false)
+    setMode(next)
+    setAuthMessage('')
+    if (!next || access?.mode !== next) {
+      storeAccess(null)
+      changeAccess(null)
+    }
+    if (next === 'history') {
+      if (!history) window.location.hash = 'history'
+    } else if (!next) {
+      window.history.replaceState(null, '', window.location.pathname + '#overview')
+      setHash('#overview')
+    } else if (history) {
+      window.location.hash = 'overview'
+    }
+  }
 
   useEffect(() => {
     if (history) return
@@ -388,11 +516,11 @@ export function App() {
     }
     void load()
     return () => abort.abort()
-  }, [token, revision, expireToken, history])
+  }, [token, revision, session, expireToken, history])
 
   const shift = data?.shift
   return <div className="app-shell">
-    <Header token={token} onToken={changeToken} history={history} />
+    <Header access={access} mode={mode} selectMode={selectMode} signIn={signIn} pending={pending} history={history} />
     <div className="workspace">
     {authMessage && <p className="notice session-notice" role="alert">{authMessage}</p>}
     {history ? <History key={session} token={token} id={hash.slice('#history/'.length)} onExpire={expireToken} /> : <main id="overview">

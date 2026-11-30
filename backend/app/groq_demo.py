@@ -1,5 +1,6 @@
 """Narrow, separately approved Groq allowance for the local jury demonstration."""
 
+from base64 import urlsafe_b64encode
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta, timezone
 from hashlib import sha256
@@ -18,7 +19,9 @@ from backend.app.groq_access import _unique_json_fields
 
 PURPOSE = "demo-stop-classification"
 PROMPT_VERSION = "groq-evidence-first-v2-demo"
+# The historical reader still identifies the previous immutable acceptance.
 ACCEPTANCE_WINDOW = "groq-demo-evidence-v2-acceptance"
+ACCEPTANCE_WINDOW_PREFIX = "groq-demo-accept-v3-"
 JURY_DAYS = (date(2026, 12, 2), date(2026, 12, 3))
 LOCAL_ZONE = timezone(timedelta(hours=5))
 S01_BUNDLE = "e21189c0df7b4dc4e7d1bfb99ea8c1b2f4c8a444a2a6484a571dce9b48e1938d"
@@ -70,10 +73,17 @@ class AuthorizedDemo:
     until: datetime
 
 
-def quota_window(stage, now):
+def acceptance_window(contract):
+    if not re.fullmatch(r"[0-9a-f]{64}", contract):
+        return None
+    # Use the complete digest within the reconciliation CLI's 64-character identifier limit.
+    return ACCEPTANCE_WINDOW_PREFIX + urlsafe_b64encode(bytes.fromhex(contract)).decode("ascii").rstrip("=")
+
+
+def quota_window(stage, now, contract=""):
     day = now.astimezone(LOCAL_ZONE).date()
     if stage == "acceptance" and day < JURY_DAYS[0]:
-        return ACCEPTANCE_WINDOW
+        return acceptance_window(contract)
     if stage == "jury" and day in JURY_DAYS:
         return f"groq-demo-evidence-v2-{day:%Y%m%d}"
     return None
@@ -147,7 +157,7 @@ def _accepted(connection, permit, model):
         WHERE a.id=ANY(:ids) AND a.result_origin='MODEL' AND a.actual_provider='groq'
           AND a.model=:model AND q.quota_window=:window AND q.state='COMPLETED' AND NOT q.blocked
           AND q.reason LIKE :contract
-    """), {"ids": list(ids), "model": model, "window": ACCEPTANCE_WINDOW,
+    """), {"ids": list(ids), "model": model, "window": acceptance_window(permit.contract_sha256),
            "contract": f"DEMO:{permit.contract_sha256}:%"}).all()
     expected = {"S01-D0": ("SUGGESTED", "BREAKDOWN"), "S01-D2": ("SUGGESTED", "MATERIAL_WAIT"),
                 "DEMO-D0": ("NEEDS_REVIEW", None)}
@@ -163,14 +173,14 @@ def authorize(connection, product_fingerprint, model, *, now=None):
         if not re.fullmatch(r"[0-9a-f]{64}", pin):
             return None
         permit = Permit.model_validate(_pinned_json(os.environ["SHIFTLENS_GROQ_DEMO_PERMIT"], pin))
-        window = quota_window(permit.stage, now)
+        window = quota_window(permit.stage, now, permit.contract_sha256)
         usage_time = datetime.fromisoformat(os.environ["SHIFTLENS_GROQ_DEMO_USAGE_AT"])
         usage_ref = os.environ["SHIFTLENS_GROQ_DEMO_USAGE_REF"]
         if (not window or permit.contract_sha256 != fingerprint(product_fingerprint)
                 or not permit.approved_by.strip() or not permit.starts_at <= now < permit.expires_at
                 or permit.expires_at - permit.starts_at > timedelta(hours=24)
-                or quota_window(permit.stage, permit.starts_at) != window
-                or quota_window(permit.stage, permit.expires_at - timedelta(microseconds=1)) != window
+                or quota_window(permit.stage, permit.starts_at, permit.contract_sha256) != window
+                or quota_window(permit.stage, permit.expires_at - timedelta(microseconds=1), permit.contract_sha256) != window
                 or len(set(permit.events)) != len(permit.events) or not set(permit.events) <= EVENTS.keys()
                 or usage_time.tzinfo is None or not timedelta(0) <= now - usage_time < timedelta(hours=2)
                 or not re.fullmatch(r"[A-Za-z0-9_.:-]{3,80}", usage_ref)):

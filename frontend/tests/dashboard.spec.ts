@@ -36,6 +36,7 @@ async function fixture(page: Page, shouldFail = () => false) {
     const req = route.request()
     const path = new URL(req.url()).pathname.replace('/api/v1', '')
     const signedIn = req.headers().authorization === 'Bearer fixture-token'
+    if (path === '/access') return route.fulfill({ json: { master: signedIn, history: false } })
     if (path === '/shifts' && shouldFail()) {
       await route.fulfill({ status: 503, json: {} })
     } else if (path === '/shifts') await route.fulfill({ json: { items: [shift] } })
@@ -90,7 +91,7 @@ test('демо показывает NEEDS_REVIEW и маркирует сохр�
     return route.fulfill({ status: 201, json: result })
   })
   await page.goto('/')
-  await page.getByText('Доступ по токену').click()
+  await page.getByRole('button', { name: 'Мастер', exact: true }).click()
   await page.getByLabel('Токен доступа').fill('fixture-token')
   await page.getByRole('button', { name: 'Войти' }).click()
   const open = page.getByRole('button', { name: 'Открыть остановку 09:40–10:10' })
@@ -137,7 +138,7 @@ test('API отдаёт процент плана, а мастер видит р�
   await expect(page.getByText(/132 шт\. до плана в 1\s500 шт\./)).toBeVisible()
   await expect(page.getByText(/От теоретической мощности в 1\s800 шт\./)).toBeVisible()
   await expect(page.getByText('432 шт.', { exact: true })).toBeVisible()
-  await page.getByText('Доступ по токену').click()
+  await page.getByRole('button', { name: 'Мастер', exact: true }).click()
   await page.getByLabel('Токен доступа').fill('fixture-token')
   await page.getByRole('button', { name: 'Войти' }).click()
   await expect(page.getByRole('region', { name: 'Простой по причинам' })).toContainText('Без причины')
@@ -161,7 +162,7 @@ test('при потере ответа анализа экран перечит�
     } })
   })
   await page.goto('http://127.0.0.1:4175/')
-  await page.getByText('Доступ по токену').click()
+  await page.getByRole('button', { name: 'Мастер', exact: true }).click()
   await page.getByLabel('Токен доступа').fill('fixture-token')
   await page.getByRole('button', { name: 'Войти' }).click()
   await page.getByRole('button', { name: 'Открыть остановку 09:40–10:10' }).click()
@@ -186,7 +187,7 @@ test('запрос анализа различает ожидание и отк�
     await route.fulfill({ status: 403, json: {} })
   })
   await page.goto('http://127.0.0.1:4175/')
-  await page.getByText('Доступ по токену').click()
+  await page.getByRole('button', { name: 'Мастер', exact: true }).click()
   await page.getByLabel('Токен доступа').fill('fixture-token')
   await page.getByRole('button', { name: 'Войти' }).click()
   await page.getByRole('button', { name: 'Открыть остановку 09:40–10:10' }).click()
@@ -205,7 +206,7 @@ test('ручное решение сохраняется отдельно от �
     if (request.method() === 'POST' && request.url().endsWith('/analyses')) analyses.push(request.url())
   })
   await page.goto('/')
-  await page.getByText('Доступ по токену').click()
+  await page.getByRole('button', { name: 'Мастер', exact: true }).click()
   await page.getByLabel('Токен доступа').fill('fixture-token')
   await page.getByRole('button', { name: 'Войти' }).click()
   await page.getByRole('button', { name: 'Открыть остановку 09:40–10:10' }).click()
@@ -235,4 +236,37 @@ test('повтор загрузки после ошибки и узкий экр
   await page.getByRole('button', { name: 'Обновить данные' }).click()
   await expect(page.getByRole('heading', { name: 'Разбор смены S01' })).toBeVisible()
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390)
+})
+
+test('сохранённый конфликт требует уточнения без автоматической категории и POST', async ({ page }) => {
+  const decisionWrites = await fixture(page)
+  const citations = [
+    { evidence_id: 'C-1', kind: 'CONTROLLER_MESSAGE', text: 'Дозатор остановился.  Сырьё отсутствует.\nЗапись 09:41.' },
+    { evidence_id: 'N-1', kind: 'SUPERVISOR_NOTE', text: 'Сырьё было в дозаторе. Оператор менял настройки.' },
+  ]
+  let posts = 0
+  await page.route('**/api/v1/stop-events/stop-one', (route) => route.fulfill({ json: {
+    ...stops[0], evidence: [], decision_version: 0, current_decision: null,
+    latest_demo_analysis: {
+      analysis_id: 'fixture-only-result', status: 'NEEDS_REVIEW', result_origin: 'MODEL', suggested_category: null,
+      explanation: null, cited_evidence: citations, evidence_ids: ['C-1', 'N-1'], model: 'test-only',
+      prompt_version: 'test-only', analyzed_at: clock('10:11'), error_code: null,
+    },
+  } }))
+  page.on('request', request => { if (request.method() === 'POST') posts++ })
+  await page.goto('/')
+  await page.getByRole('button', { name: 'Мастер', exact: true }).click()
+  await page.getByLabel('Токен доступа').fill('fixture-token')
+  await page.getByRole('button', { name: 'Войти' }).click()
+  await expect(page.getByRole('button', { name: 'Завершить сеанс' })).toBeVisible()
+  await page.getByRole('button', { name: 'Открыть остановку 09:40–10:10' }).click()
+  await expect(page.getByRole('heading', { name: 'Что уточнить мастеру' })).toBeVisible()
+  const rendered = page.getByRole('list', { name: 'Исходные свидетельства анализа' }).locator('blockquote')
+  expect(await rendered.allTextContents()).toEqual(citations.map(value => value.text))
+  await expect(page.getByLabel('Категория')).toHaveValue('')
+  await expect(page.getByRole('button', { name: 'Сохранить решение' })).toBeDisabled()
+  await page.getByLabel('Категория').selectOption('CHANGEOVER')
+  await page.getByRole('button', { name: 'Сохранить решение' }).click()
+  await expect.poll(decisionWrites).toBe(1)
+  expect(posts).toBe(0)
 })

@@ -1,0 +1,2 @@
+machine_id,shift_id,product,start,end,planned_seconds,ideal_cycle_s,active_cavities,target_good
+TPA-QA,QA-CONFLICT-001,Синтетический образец,2026-11-30T08:00:00+05:00,2026-11-30T08:03:00+05:00,180,30,1,4

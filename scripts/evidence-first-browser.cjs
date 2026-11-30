@@ -53,7 +53,7 @@ async function drive(options) {
     diagnostic.stage = 'master-login'
     const homepage = await page.goto(url, { waitUntil: 'domcontentloaded' })
     if (!homepage?.ok()) throw new Error('Candidate is unavailable')
-    await page.getByText('Доступ по токену', { exact: true }).click()
+    await page.getByRole('button', { name: 'Мастер', exact: true }).click()
     await page.getByLabel('Токен доступа').fill(master)
     await page.getByRole('button', { name: 'Войти', exact: true }).click()
 

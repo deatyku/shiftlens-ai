@@ -278,3 +278,16 @@ footer { color: var(--dim); }
   .history-kpis > div { padding: 10px; }
   .pagination > div { margin-left: auto; }
 }
+
+.access-modes { display: flex; flex-wrap: wrap; gap: .35rem; }
+.access-modes [aria-pressed="true"] { outline: 1px solid currentColor; outline-offset: -2px; }
+.access-form { display: grid; gap: .4rem; margin-block-start: .45rem; max-width: 26rem; }
+.access-form input[type="password"] { width: 100%; }
+.remember-access { display: flex; align-items: start; gap: .4rem; }
+
+.access-modes > button { width: auto; flex: 1 1 auto; }
+.access-form label, .access-form p { color: #f4fbf6; }
+.access-form input[type="checkbox"] { width: auto; margin: .15rem 0 0; }
+@media (max-width: 620px) {
+  .session-access { grid-column: 1 / -1; grid-row: 3; }
+}

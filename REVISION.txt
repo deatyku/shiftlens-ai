@@ -1,7 +1,8 @@
-Source revision: b948a910ac5742b1328e310fe6de53ec9a580bb2
+Public parent revision: b784aabad672fd5e8e1b9928e51d5408abf6b494
+Accepted production candidate tree: 37afbb7a447e0f0d1c90021f04e178c0a0824f4a
 Database revision: 0005_history_read_grants
-Evidence-First fingerprint: 6ac828e602466e0b365d8784b9ce11998f533907b9f159066bd0c8c05d68d490
-Production deployment: f30e34c4
+Evidence-First fingerprint: c9a3fbfd70cacbd70aeb0052f6b7f720239b102c3d428d9cffe18292ecd841ff
+Production deployment: 8f42a347-6408-4518-aead-2c418e3ec6c9
 VITE_AI_ANALYSIS_ENABLED=false
 VITE_AI_DEMO_ENABLED=true
 APPROVED_REPORT_SHA256=None

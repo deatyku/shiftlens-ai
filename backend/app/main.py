@@ -186,6 +186,14 @@ def history_response(payload):
     return json_response(payload, headers={"Cache-Control": "private, no-store"})
 
 
+@app.get("/api/v1/access")
+def access_modes(request: Request):
+    engine, actor = access(request, history=True)
+    return history_response({
+        "master": "MASTER" in actor["roles"],
+        "history": history_access.authorize(engine, actor) is not None,
+    })
+
 def history_id(value):
     try:
         return UUID(value)
